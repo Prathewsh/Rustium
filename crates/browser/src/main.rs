@@ -726,37 +726,63 @@ fn fetch_favicon(base_url: &str, html_source: &str) -> Option<DecodedImage> {
 }
 
 fn blit_image_scaled(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, target: usize) {
-    if img.width == 0 || img.height == 0 {
+    if img.width == 0 || img.height == 0 || target == 0 {
         return;
     }
     let bx = x as usize;
     let by = y as usize;
+    let sx_scale = (img.width as f32 - 1.0).max(0.0) / (target as f32 - 1.0).max(1.0);
+    let sy_scale = (img.height as f32 - 1.0).max(0.0) / (target as f32 - 1.0).max(1.0);
+    let sample = |ix: usize, iy: usize| -> Color {
+        img.pixels[iy.min(img.height - 1) * img.width + ix.min(img.width - 1)]
+    };
+
     for dy in 0..target {
         let py = by + dy;
         if py >= canvas.height {
             break;
         }
-        let sy = (dy * img.height) / target;
+        let fy = dy as f32 * sy_scale;
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(img.height - 1);
+        let wy = fy - y0 as f32;
         for dx in 0..target {
             let px = bx + dx;
             if px >= canvas.width {
                 break;
             }
-            let sx = (dx * img.width) / target;
-            let src = img.pixels[sy * img.width + sx];
-            let alpha = src.a as f32 / 255.0;
-            if alpha > 0.0 {
+            let fx = dx as f32 * sx_scale;
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(img.width - 1);
+            let wx = fx - x0 as f32;
+
+            let p00 = sample(x0, y0);
+            let p10 = sample(x1, y0);
+            let p01 = sample(x0, y1);
+            let p11 = sample(x1, y1);
+
+            let bilerp = |a: u8, b: u8, c: u8, d: u8| -> f32 {
+                let top = a as f32 * (1.0 - wx) + b as f32 * wx;
+                let bot = c as f32 * (1.0 - wx) + d as f32 * wx;
+                top * (1.0 - wy) + bot * wy
+            };
+
+            let src_a = bilerp(p00.a, p10.a, p01.a, p11.a) / 255.0;
+            if src_a > 0.001 {
+                let src_r = bilerp(p00.r, p10.r, p01.r, p11.r);
+                let src_g = bilerp(p00.g, p10.g, p01.g, p11.g);
+                let src_b = bilerp(p00.b, p10.b, p01.b, p11.b);
                 let idx = py * canvas.width + px;
                 let dst = canvas.pixels[idx];
-                let blend = |fg: u8, bg: u8| -> u8 {
-                    (fg as f32 * alpha + bg as f32 * (1.0 - alpha))
+                let blend = |fg: f32, bg: u8| -> u8 {
+                    (fg * src_a + bg as f32 * (1.0 - src_a))
                         .round()
                         .clamp(0.0, 255.0) as u8
                 };
                 canvas.pixels[idx] = Color {
-                    r: blend(src.r, dst.r),
-                    g: blend(src.g, dst.g),
-                    b: blend(src.b, dst.b),
+                    r: blend(src_r, dst.r),
+                    g: blend(src_g, dst.g),
+                    b: blend(src_b, dst.b),
                     a: 255,
                 };
             }
@@ -1910,6 +1936,22 @@ impl ApplicationHandler for BrowserApp {
                     gpu.config.width = new_size.width.max(1);
                     gpu.config.height = new_size.height.max(1);
                     gpu.surface.configure(&gpu.device, &gpu.config);
+                }
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(1.0);
+                let new_w = (new_size.width as f64 / scale).max(200.0) as f32;
+                let new_h = (new_size.height as f64 / scale).max(160.0) as f32;
+                if (new_w - self.width).abs() > 1.0 || (new_h - self.height).abs() > 1.0 {
+                    self.width = new_w;
+                    self.height = new_h;
+                    self.chrome_dirty = true;
+                    self.refresh_internal_tabs();
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
