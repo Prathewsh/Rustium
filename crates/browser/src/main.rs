@@ -16,12 +16,17 @@ use rustium_net::{fetch_http, fetch_https, HttpRequest};
 use rustium_url::Gurl;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 fn main() -> ExitCode {
     let cli = CommandLine::from_env();
+    if cli.switch_value("type") == Some("renderer") {
+        rustium_content::renderer::run_renderer_stdio();
+        return ExitCode::SUCCESS;
+    }
     let Some(target) = cli.args().first() else {
         log(
             Level::Error,
@@ -98,7 +103,7 @@ fn main() -> ExitCode {
     }
 
     if cli.has_switch("gui") {
-        if let Err(e) = run_gui(target.clone(), canvas) {
+        if let Err(e) = run_gui(target.clone(), canvas, css_source) {
             log(Level::Error, "browser", &format!("gui error: {e}"));
             return ExitCode::FAILURE;
         }
@@ -190,9 +195,19 @@ struct GpuState {
     config: wgpu::SurfaceConfiguration,
 }
 
-struct BrowserApp {
-    title: String,
+struct Tab {
+    url: String,
     canvas: Canvas,
+}
+
+struct BrowserApp {
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    address_bar: String,
+    modifiers: Modifiers,
+    width: f32,
+    height: f32,
+    css_source: String,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
 }
@@ -200,12 +215,10 @@ struct BrowserApp {
 impl ApplicationHandler for BrowserApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
+            let title = self.tabs[self.active_tab].url.clone();
             let attrs = Window::default_attributes()
-                .with_title(format!("Rustium — {}", self.title))
-                .with_inner_size(LogicalSize::new(
-                    self.canvas.width as f64,
-                    self.canvas.height as f64,
-                ));
+                .with_title(format!("Rustium — {title}"))
+                .with_inner_size(LogicalSize::new(self.width as f64, self.height as f64));
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
             let size = window.inner_size();
 
@@ -224,7 +237,10 @@ impl ApplicationHandler for BrowserApp {
                 .formats
                 .iter()
                 .copied()
-                .find(|f| *f == wgpu::TextureFormat::Rgba8UnormSrgb || *f == wgpu::TextureFormat::Bgra8UnormSrgb)
+                .find(|f| {
+                    *f == wgpu::TextureFormat::Rgba8UnormSrgb
+                        || *f == wgpu::TextureFormat::Bgra8UnormSrgb
+                })
                 .unwrap_or(caps.formats[0]);
 
             let config = wgpu::SurfaceConfiguration {
@@ -253,6 +269,76 @@ impl ApplicationHandler for BrowserApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m,
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let ctrl_or_cmd =
+                    self.modifiers.state().control_key() || self.modifiers.state().super_key();
+                match event.logical_key {
+                    Key::Named(NamedKey::Enter) => {
+                        let url = self.address_bar.trim().to_string();
+                        if let Ok(html_src) = load_source(&url) {
+                            let canvas = render_canvas(
+                                &url,
+                                &html_src,
+                                &self.css_source,
+                                self.width,
+                                self.height,
+                            );
+                            self.tabs[self.active_tab] = Tab {
+                                url: url.clone(),
+                                canvas,
+                            };
+                            if let Some(w) = &self.window {
+                                w.set_title(&format!("Rustium — {url}"));
+                                w.request_redraw();
+                            }
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        self.address_bar.pop();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::Tab) if ctrl_or_cmd => {
+                        self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                        self.address_bar = self.tabs[self.active_tab].url.clone();
+                        if let Some(w) = &self.window {
+                            w.set_title(&format!(
+                                "Rustium — {}",
+                                self.tabs[self.active_tab].url
+                            ));
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ctrl_or_cmd && ch.eq_ignore_ascii_case("t") => {
+                        let blank = render_canvas(
+                            "about:blank",
+                            "<div>New Tab</div>",
+                            &self.css_source,
+                            self.width,
+                            self.height,
+                        );
+                        self.tabs.push(Tab {
+                            url: "about:blank".to_string(),
+                            canvas: blank,
+                        });
+                        self.active_tab = self.tabs.len() - 1;
+                        self.address_bar.clear();
+                        if let Some(w) = &self.window {
+                            w.set_title("Rustium — about:blank");
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if !ctrl_or_cmd => {
+                        self.address_bar.push_str(ch);
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.config.width = new_size.width.max(1);
@@ -265,14 +351,15 @@ impl ApplicationHandler for BrowserApp {
                     if let wgpu::CurrentSurfaceTexture::Success(frame) =
                         gpu.surface.get_current_texture()
                     {
-                        let w = gpu.config.width.min(self.canvas.width as u32);
-                        let h = gpu.config.height.min(self.canvas.height as u32);
+                        let canvas = &self.tabs[self.active_tab].canvas;
+                        let w = gpu.config.width.min(canvas.width as u32);
+                        let h = gpu.config.height.min(canvas.height as u32);
                         let bgra = gpu.config.format == wgpu::TextureFormat::Bgra8Unorm
                             || gpu.config.format == wgpu::TextureFormat::Bgra8UnormSrgb;
                         let mut bytes = Vec::with_capacity((w * h * 4) as usize);
                         for y in 0..h as usize {
                             for x in 0..w as usize {
-                                let px = self.canvas.pixels[y * self.canvas.width + x];
+                                let px = canvas.pixels[y * canvas.width + x];
                                 if bgra {
                                     bytes.extend_from_slice(&[px.b, px.g, px.r, px.a]);
                                 } else {
@@ -321,12 +408,19 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
-fn run_gui(title: String, canvas: Canvas) -> Result<(), String> {
+fn run_gui(title: String, canvas: Canvas, css_source: String) -> Result<(), String> {
+    let width = canvas.width as f32;
+    let height = canvas.height as f32;
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = BrowserApp {
-        title,
-        canvas,
+        address_bar: title.clone(),
+        tabs: vec![Tab { url: title, canvas }],
+        active_tab: 0,
+        modifiers: Modifiers::default(),
+        width,
+        height,
+        css_source,
         window: None,
         gpu: None,
     };

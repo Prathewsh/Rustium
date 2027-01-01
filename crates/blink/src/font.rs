@@ -1,5 +1,36 @@
+use std::fs;
+use std::sync::OnceLock;
+
+use fontdue::{Font, FontSettings};
+
 pub const GLYPH_WIDTH: usize = 5;
 pub const GLYPH_HEIGHT: usize = 7;
+
+const SYSTEM_FONT_PATHS: &[&str] = &[
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Supplemental/Helvetica.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+];
+
+static SYSTEM_FONT: OnceLock<Option<Font>> = OnceLock::new();
+
+pub fn system_font() -> Option<&'static Font> {
+    SYSTEM_FONT
+        .get_or_init(|| {
+            for path in SYSTEM_FONT_PATHS {
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                        return Some(font);
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
 
 pub fn glyph(c: char) -> [u8; GLYPH_HEIGHT] {
     match c.to_ascii_uppercase() {

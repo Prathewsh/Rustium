@@ -73,14 +73,14 @@ pub fn layout_tree<'a>(node: &'a StyledNode<'a>, mut containing_block: Dimension
 
 fn build_layout_tree<'a>(style_node: &'a StyledNode<'a>) -> LayoutBox<'a> {
     let mut root = LayoutBox::new(match style_node.display() {
-        Display::Block => BoxType::BlockNode(style_node),
+        Display::Block | Display::Flex => BoxType::BlockNode(style_node),
         Display::Inline => BoxType::InlineNode(style_node),
         Display::None => panic!("root node has display: none"),
     });
 
     for child in &style_node.children {
         match child.display() {
-            Display::Block => root.children.push(build_layout_tree(child)),
+            Display::Block | Display::Flex => root.children.push(build_layout_tree(child)),
             Display::Inline => root
                 .get_inline_container()
                 .children
@@ -216,6 +216,36 @@ impl<'a> LayoutBox<'a> {
     }
 
     fn layout_block_children(&mut self) {
+        let is_flex_row = match self.box_type {
+            BoxType::BlockNode(style) => {
+                style.display() == Display::Flex
+                    && !matches!(
+                        style.value("flex-direction"),
+                        Some(Value::Keyword(s)) if s == "column"
+                    )
+            }
+            _ => false,
+        };
+
+        if is_flex_row && !self.children.is_empty() {
+            let count = self.children.len() as f32;
+            let share = self.dimensions.content.width / count;
+            let base_x = self.dimensions.content.x;
+            let base_y = self.dimensions.content.y;
+            let mut max_h = 0.0_f32;
+            for (i, child) in self.children.iter_mut().enumerate() {
+                let mut cb = self.dimensions;
+                cb.content.x = base_x + share * i as f32;
+                cb.content.y = base_y;
+                cb.content.width = share;
+                cb.content.height = 0.0;
+                child.layout(cb);
+                max_h = max_h.max(child.dimensions.margin_box().height);
+            }
+            self.dimensions.content.height = max_h;
+            return;
+        }
+
         let d = &mut self.dimensions;
         for child in &mut self.children {
             child.layout(*d);

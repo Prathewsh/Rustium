@@ -47,6 +47,37 @@ fn eval_dom_expr(js: &mut Runtime, dom: &Node, expr: &str) -> Result<Value, Stri
     js.eval(expr)
 }
 
+pub fn run_renderer_stdio() {
+    use std::io::{self, BufRead, Write};
+    if let Err(err) = crate::sandbox::apply_renderer_sandbox() {
+        eprintln!("[ERROR:sandbox] {err}");
+        return;
+    }
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut js = Runtime::new();
+    for line in stdin.lock().lines() {
+        let Ok(html_src) = line else {
+            break;
+        };
+        if html_src == "__RUSTIUM_SHUTDOWN__" {
+            break;
+        }
+        let dom = html::parse(&html_src);
+        let mut script_results = Vec::new();
+        for script in dom.find_by_tag("script") {
+            let code = script.text_content();
+            if !code.trim().is_empty() {
+                if let Ok(val) = eval_script_with_dom(&mut js, &dom, &code) {
+                    script_results.push(format!("{val:?}"));
+                }
+            }
+        }
+        let _ = writeln!(stdout, "COMMIT scripts={}", script_results.len());
+        let _ = stdout.flush();
+    }
+}
+
 pub fn run_renderer(endpoint: IpcEndpoint<RendererToBrowser, BrowserToRenderer>) {
     let mut js = Runtime::new();
     while let Ok(msg) = endpoint.rx.recv() {

@@ -1,12 +1,14 @@
 use crate::css::{Color, Value};
 use crate::dom::NodeData;
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
+use crate::image::{self, DecodedImage};
 use crate::layout::{BoxType, LayoutBox, Rect};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
     SolidColor(Color, Rect),
     DrawText(String, Color, Rect),
+    DrawImage(DecodedImage, Rect),
 }
 
 pub type DisplayList = Vec<DisplayCommand>;
@@ -47,30 +49,106 @@ impl Canvas {
                 }
             }
             DisplayCommand::DrawText(text, color, rect) => {
-                let mut cursor_x = rect.x.max(0.0) as usize;
-                let base_y = rect.y.max(0.0) as usize;
-                for ch in text.chars() {
-                    let rows = font::glyph(ch);
-                    for (dy, bits) in rows.iter().enumerate() {
-                        let y = base_y + dy;
-                        if y >= self.height {
-                            break;
-                        }
-                        for dx in 0..GLYPH_WIDTH {
-                            if (bits >> (GLYPH_WIDTH - 1 - dx)) & 1 == 1 {
-                                let x = cursor_x + dx;
-                                if x < self.width {
-                                    self.pixels[y * self.width + x] = *color;
+                if let Some(font) = font::system_font() {
+                    let px_size = 14.0_f32;
+                    let mut cursor_x = rect.x.max(0.0);
+                    let baseline_y = rect.y.max(0.0) + px_size;
+                    for ch in text.chars() {
+                        let (metrics, bitmap) = font.rasterize(ch, px_size);
+                        let gx = (cursor_x + metrics.xmin as f32) as isize;
+                        let gy = (baseline_y - metrics.height as f32 - metrics.ymin as f32) as isize;
+                        for row in 0..metrics.height {
+                            let y = gy + row as isize;
+                            if y < 0 || y as usize >= self.height {
+                                continue;
+                            }
+                            for col in 0..metrics.width {
+                                let x = gx + col as isize;
+                                if x < 0 || x as usize >= self.width {
+                                    continue;
+                                }
+                                let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
+                                if alpha > 0.0 {
+                                    let idx = y as usize * self.width + x as usize;
+                                    let dst = self.pixels[idx];
+                                    let blend = |fg: u8, bg: u8| -> u8 {
+                                        ((fg as f32 * alpha) + (bg as f32 * (1.0 - alpha)))
+                                            .round()
+                                            .clamp(0.0, 255.0) as u8
+                                    };
+                                    self.pixels[idx] = Color {
+                                        r: blend(color.r, dst.r),
+                                        g: blend(color.g, dst.g),
+                                        b: blend(color.b, dst.b),
+                                        a: 255,
+                                    };
                                 }
                             }
                         }
+                        cursor_x += metrics.advance_width;
+                        if cursor_x >= self.width as f32 {
+                            break;
+                        }
                     }
-                    cursor_x += GLYPH_WIDTH + 1;
-                    if cursor_x >= self.width {
-                        break;
+                } else {
+                    let mut cursor_x = rect.x.max(0.0) as usize;
+                    let base_y = rect.y.max(0.0) as usize;
+                    for ch in text.chars() {
+                        let rows = font::glyph(ch);
+                        for (dy, bits) in rows.iter().enumerate() {
+                            let y = base_y + dy;
+                            if y >= self.height {
+                                break;
+                            }
+                            for dx in 0..GLYPH_WIDTH {
+                                if (bits >> (GLYPH_WIDTH - 1 - dx)) & 1 == 1 {
+                                    let x = cursor_x + dx;
+                                    if x < self.width {
+                                        self.pixels[y * self.width + x] = *color;
+                                    }
+                                }
+                            }
+                        }
+                        cursor_x += GLYPH_WIDTH + 1;
+                        if cursor_x >= self.width {
+                            break;
+                        }
+                    }
+                    let _ = GLYPH_HEIGHT;
+                }
+            }
+            DisplayCommand::DrawImage(img, rect) => {
+                let base_x = rect.x.max(0.0) as isize;
+                let base_y = rect.y.max(0.0) as isize;
+                for row in 0..img.height {
+                    let y = base_y + row as isize;
+                    if y < 0 || y as usize >= self.height {
+                        continue;
+                    }
+                    for col in 0..img.width {
+                        let x = base_x + col as isize;
+                        if x < 0 || x as usize >= self.width {
+                            continue;
+                        }
+                        let src = img.pixels[row * img.width + col];
+                        let alpha = src.a as f32 / 255.0;
+                        if alpha > 0.0 {
+                            let idx = y as usize * self.width + x as usize;
+                            let dst = self.pixels[idx];
+                            let blend = |fg: u8, bg: u8| -> u8 {
+                                ((fg as f32 * alpha) + (bg as f32 * (1.0 - alpha)))
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8
+                            };
+                            self.pixels[idx] = Color {
+                                r: blend(src.r, dst.r),
+                                g: blend(src.g, dst.g),
+                                b: blend(src.b, dst.b),
+                                a: 255,
+                            };
+                        }
                     }
                 }
-                let _ = GLYPH_HEIGHT;
             }
         }
     }
@@ -94,9 +172,34 @@ pub fn paint(layout_root: &LayoutBox<'_>, bounds: Rect) -> Canvas {
 fn render_layout_box(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
     render_background(list, layout_box);
     render_borders(list, layout_box);
+    render_image(list, layout_box);
     render_text(list, layout_box);
     for child in &layout_box.children {
         render_layout_box(list, child);
+    }
+}
+
+fn render_image(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
+    let style = match layout_box.box_type {
+        BoxType::BlockNode(s) | BoxType::InlineNode(s) => s,
+        BoxType::AnonymousBlock => return,
+    };
+    let Some(el) = style.node.as_element() else {
+        return;
+    };
+    if el.tag_name != "img" {
+        return;
+    }
+    let Some(src) = el.attr("src") else {
+        return;
+    };
+    if let Ok(bytes) = std::fs::read(src) {
+        if let Ok(decoded) = image::decode(&bytes) {
+            list.push(DisplayCommand::DrawImage(
+                decoded,
+                layout_box.dimensions.content,
+            ));
+        }
     }
 }
 

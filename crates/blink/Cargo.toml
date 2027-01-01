@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = "0.51.0"
 rustium-base = { path = "../base" }
 rustium-url = { path = "../url" }

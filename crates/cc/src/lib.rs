@@ -53,6 +53,12 @@ impl Compositor {
                     r.y += oy;
                     DisplayCommand::DrawText(text.clone(), *color, r)
                 }
+                DisplayCommand::DrawImage(img, rect) => {
+                    let mut r = *rect;
+                    r.x += ox;
+                    r.y += oy;
+                    DisplayCommand::DrawImage(img.clone(), r)
+                }
             };
             canvas.paint_item(&shifted);
         }

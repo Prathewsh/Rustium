@@ -20,6 +20,7 @@ impl<'a> StyledNode<'a> {
     pub fn display(&self) -> Display {
         match self.value("display") {
             Some(Value::Keyword(s)) if s == "block" => Display::Block,
+            Some(Value::Keyword(s)) if s == "flex" => Display::Flex,
             Some(Value::Keyword(s)) if s == "none" => Display::None,
             _ => Display::Inline,
         }
@@ -30,6 +31,7 @@ impl<'a> StyledNode<'a> {
 pub enum Display {
     Inline,
     Block,
+    Flex,
     None,
 }
 
