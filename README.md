@@ -1,8 +1,14 @@
-# rustium
+<p align="center">
+  <img src="docs/logo.png" alt="Rustium logo" width="96" />
+</p>
+
+<h1 align="center">Rustium</h1>
+
+<p align="center">
+  Experimental browser engine written in Rust, structured after <a href="https://github.com/chromium/chromium">Chromium's</a> architecture.
+</p>
 
 ![Rustium browser screenshot](docs/screenshot.png)
-
-Experimental browser engine written in Rust, structured after [Chromium's](https://github.com/chromium/chromium) architecture.
 
 ## Architecture
 
