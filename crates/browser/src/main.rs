@@ -167,6 +167,36 @@ const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_HEIGHT;
 const TAB_WIDTH: f32 = 176.0;
 const TAB_START_X: f32 = 42.0;
 
+const HISTORY_FILE: &str = ".rustium_history";
+
+fn load_history() -> Vec<String> {
+    fs::read_to_string(HISTORY_FILE)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_history(url: &str) {
+    if url.starts_with("about:") || url.starts_with("rustium://") {
+        return;
+    }
+    let mut items = load_history();
+    if items.last().map(String::as_str) == Some(url) {
+        return;
+    }
+    items.push(url.to_string());
+    if items.len() > 200 {
+        items.drain(0..items.len() - 200);
+    }
+    let _ = fs::write(HISTORY_FILE, items.join("\n"));
+}
+
 const BOOKMARKS_FILE: &str = ".rustium_bookmarks";
 
 fn load_bookmarks() -> Vec<(String, String)> {
@@ -397,6 +427,9 @@ fn render_internal_page(
 
     let title = match url {
         "rustium://history" => "History",
+        "rustium://downloads" => "Downloads",
+        "rustium://bookmarks" => "Bookmarks",
+        "rustium://extensions" => "Extensions",
         "rustium://about" => "About Rustium",
         _ => "Settings",
     };
@@ -409,6 +442,9 @@ fn render_internal_page(
     let sidebar_items = [
         ("Appearance", url == "rustium://settings"),
         ("History", url == "rustium://history"),
+        ("Downloads", url == "rustium://downloads"),
+        ("Bookmarks", url == "rustium://bookmarks"),
+        ("Extensions", url == "rustium://extensions"),
         ("About Rustium", url == "rustium://about"),
     ];
     for (i, (label, active)) in sidebar_items.iter().enumerate() {
@@ -426,6 +462,13 @@ fn render_internal_page(
             if *active { accent } else { fg },
             Rect { x: 26.0, y: sy + 7.0, width: 140.0, height: 16.0 },
         ));
+        if *label == "Extensions" {
+            let ext_hex = if *active { "#8ab4f8" } else { "#9aa0a6" };
+            let ext_svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="{ext_hex}"><path d="M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>"##
+            );
+            blit_svg(&mut canvas, sidebar_w - 34.0, sy + 7.0, ext_svg.as_bytes());
+        }
     }
 
     let card_x = sidebar_w + 36.0;
@@ -439,18 +482,24 @@ fn render_internal_page(
                 fg,
                 Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
             ));
-            let rows = history.len().max(1).min(10);
+            let global_hist = load_history();
+            let list = if global_hist.is_empty() {
+                history
+            } else {
+                global_hist.as_slice()
+            };
+            let rows = list.len().max(1).min(12);
             let card_h = rows as f32 * 36.0 + 16.0;
             fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
             fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
-            if history.is_empty() {
+            if list.is_empty() {
                 canvas.paint_item(&DisplayCommand::DrawText(
                     "No visited pages yet".to_string(),
                     muted,
                     Rect { x: card_x + 16.0, y: card_y + 16.0, width: card_w - 32.0, height: 16.0 },
                 ));
             } else {
-                for (i, item) in history.iter().rev().take(10).enumerate() {
+                for (i, item) in list.iter().rev().take(12).enumerate() {
                     let ry = card_y + 10.0 + i as f32 * 36.0;
                     canvas.paint_item(&DisplayCommand::DrawText(
                         item.clone(),
@@ -465,6 +514,70 @@ fn render_internal_page(
                     }
                 }
             }
+        }
+        "rustium://downloads" => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "Downloads".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let card_h = 64.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "No downloads yet".to_string(),
+                muted,
+                Rect { x: card_x + 16.0, y: card_y + 22.0, width: card_w - 32.0, height: 16.0 },
+            ));
+        }
+        "rustium://bookmarks" => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "Bookmarks".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let bookmarks = load_bookmarks();
+            let rows = bookmarks.len().max(1).min(12);
+            let card_h = rows as f32 * 36.0 + 16.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            if bookmarks.is_empty() {
+                canvas.paint_item(&DisplayCommand::DrawText(
+                    "No bookmarks yet — click the star icon in the address bar".to_string(),
+                    muted,
+                    Rect { x: card_x + 16.0, y: card_y + 16.0, width: card_w - 32.0, height: 16.0 },
+                ));
+            } else {
+                for (i, (label, bm_url)) in bookmarks.iter().take(12).enumerate() {
+                    let ry = card_y + 10.0 + i as f32 * 36.0;
+                    canvas.paint_item(&DisplayCommand::DrawText(
+                        format!("{label}  —  {bm_url}"),
+                        fg,
+                        Rect { x: card_x + 16.0, y: ry + 8.0, width: card_w - 32.0, height: 16.0 },
+                    ));
+                    if i + 1 < rows {
+                        canvas.paint_item(&DisplayCommand::SolidColor(
+                            border,
+                            Rect { x: card_x + 16.0, y: ry + 34.0, width: card_w - 32.0, height: 1.0 },
+                        ));
+                    }
+                }
+            }
+        }
+        "rustium://extensions" => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "Extensions".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let card_h = 64.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "No extensions installed".to_string(),
+                muted,
+                Rect { x: card_x + 16.0, y: card_y + 22.0, width: card_w - 32.0, height: 16.0 },
+            ));
         }
         "rustium://about" => {
             canvas.paint_item(&DisplayCommand::DrawText(
@@ -1011,6 +1124,9 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             "about:newtab" | "about:blank" => "New Tab".to_string(),
             "rustium://settings" => "Settings".to_string(),
             "rustium://history" => "History".to_string(),
+            "rustium://downloads" => "Downloads".to_string(),
+            "rustium://bookmarks" => "Bookmarks".to_string(),
+            "rustium://extensions" => "Extensions".to_string(),
             "rustium://about" => "About Rustium".to_string(),
             u => u
                 .trim_start_matches("https://")
@@ -1327,6 +1443,13 @@ impl Tab {
         links: Vec<(Rect, String)>,
         favicon: Option<DecodedImage>,
     ) {
+        if self.url == url {
+            self.canvas = canvas;
+            self.links = links;
+            self.favicon = favicon;
+            return;
+        }
+        record_history(&url);
         self.history.truncate(self.history_idx + 1);
         self.history.push(url.clone());
         self.history_idx = self.history.len() - 1;
@@ -1418,9 +1541,9 @@ const MENU_ENTRIES: &[MenuEntry] = &[
     MenuEntry::Item { label: "New Window", shortcut: "Cmd+N", dest: "about:newtab" },
     MenuEntry::Separator,
     MenuEntry::Item { label: "History", shortcut: ">", dest: "rustium://history" },
-    MenuEntry::Item { label: "Downloads", shortcut: ">", dest: "rustium://history" },
-    MenuEntry::Item { label: "Bookmarks", shortcut: ">", dest: "rustium://settings" },
-    MenuEntry::Item { label: "Extensions", shortcut: ">", dest: "rustium://about" },
+    MenuEntry::Item { label: "Downloads", shortcut: ">", dest: "rustium://downloads" },
+    MenuEntry::Item { label: "Bookmarks", shortcut: ">", dest: "rustium://bookmarks" },
+    MenuEntry::Item { label: "Extensions", shortcut: ">", dest: "https://chromewebstore.google.com" },
     MenuEntry::Separator,
     MenuEntry::Item { label: "Settings", shortcut: "Cmd+,", dest: "rustium://settings" },
     MenuEntry::Item { label: "About Rustium", shortcut: ">", dest: "rustium://about" },
@@ -1469,6 +1592,28 @@ fn menu_icon_svg(label: &str, hex: &str) -> String {
 
 impl BrowserApp {
     fn open_internal_tab(&mut self, url: &str) {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let owned = url.to_string();
+            if let Ok(html_src) = load_source(&owned) {
+                let (canvas, links) = render_page(&owned, &html_src, &self.css_source, self.width, self.height);
+                let fav = fetch_favicon(&owned, &html_src);
+                let mut tab = Tab::new(owned.clone(), canvas, links);
+                tab.favicon = fav;
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                self.address_bar = owned.clone();
+                self.cursor_idx = self.address_bar.chars().count();
+                self.sel_anchor = None;
+                self.scroll_y = 0.0;
+                self.chrome_dirty = true;
+                if let Some(w) = &self.window {
+                    w.set_title(&format!("Rustium — {owned}"));
+                }
+            } else {
+                log(Level::Error, "browser", &format!("failed to load {owned}"));
+            }
+            return;
+        }
         let canvas = if url == "about:newtab" {
             render_new_tab_themed(self.width, self.height, self.theme)
         } else {
@@ -1491,6 +1636,9 @@ impl BrowserApp {
                 "about:newtab" => "New Tab",
                 "rustium://settings" => "Settings",
                 "rustium://history" => "History",
+                "rustium://downloads" => "Downloads",
+                "rustium://bookmarks" => "Bookmarks",
+                "rustium://extensions" => "Extensions",
                 "rustium://about" => "About Rustium",
                 _ => url,
             };
@@ -1924,16 +2072,23 @@ impl ApplicationHandler for BrowserApp {
                             let dest = match idx {
                                 0 => Some("rustium://settings"),
                                 1 => Some("rustium://history"),
-                                2 => Some("rustium://about"),
+                                2 => Some("rustium://downloads"),
+                                3 => Some("rustium://bookmarks"),
+                                4 => Some("https://chromewebstore.google.com"),
+                                5 => Some("rustium://about"),
                                 _ => None,
                             };
                             if let Some(url) = dest {
-                                let hist = self.tabs[self.active_tab].history.clone();
-                                let canvas = render_internal_page(url, self.width, self.height, self.theme, &hist);
-                                self.tabs[self.active_tab].push_navigation(url.to_string(), canvas, Vec::new(), None);
-                                self.address_bar = url.to_string();
-                                self.cursor_idx = self.address_bar.chars().count();
-                                self.chrome_dirty = true;
+                                if url.starts_with("https://") || url.starts_with("http://") {
+                                    self.open_internal_tab(url);
+                                } else {
+                                    let hist = self.tabs[self.active_tab].history.clone();
+                                    let canvas = render_internal_page(url, self.width, self.height, self.theme, &hist);
+                                    self.tabs[self.active_tab].push_navigation(url.to_string(), canvas, Vec::new(), None);
+                                    self.address_bar = url.to_string();
+                                    self.cursor_idx = self.address_bar.chars().count();
+                                    self.chrome_dirty = true;
+                                }
                             }
                         } else if cur_url == "rustium://settings" && logical_x >= 226.0 && page_y >= 60.0 {
                             let row = ((page_y - 60.0) / 40.0) as usize;

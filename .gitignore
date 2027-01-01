@@ -8,6 +8,7 @@
 *.log
 .rustium_session
 .rustium_bookmarks
+.rustium_history
 
 # macOS
 .DS_Store
