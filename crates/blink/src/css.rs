@@ -221,7 +221,14 @@ impl<'a> Parser<'a> {
         match self.next_char() {
             Some('0'..='9') => self.parse_length(),
             Some('#') => self.parse_color(),
-            _ => Value::Keyword(self.parse_identifier()),
+            _ => {
+                let ident = self.parse_identifier();
+                if let Some(color) = named_color(&ident) {
+                    Value::Color(color)
+                } else {
+                    Value::Keyword(ident)
+                }
+            }
         }
     }
 
@@ -243,6 +250,12 @@ impl<'a> Parser<'a> {
             let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
             let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
             let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+            Value::Color(Color { r, g, b, a: 255 })
+        } else if hex.len() == 3 {
+            let dup = |b: u8| (b << 4) | b;
+            let r = u8::from_str_radix(&hex[0..1], 16).map(dup).unwrap_or(0);
+            let g = u8::from_str_radix(&hex[1..2], 16).map(dup).unwrap_or(0);
+            let b = u8::from_str_radix(&hex[2..3], 16).map(dup).unwrap_or(0);
             Value::Color(Color { r, g, b, a: 255 })
         } else {
             Value::Keyword(format!("#{hex}"))
@@ -293,6 +306,32 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
+pub fn parse_inline_declarations(source: &str) -> Vec<Declaration> {
+    let wrapped = format!("* {{ {source} }}");
+    parse(&wrapped)
+        .rules
+        .into_iter()
+        .flat_map(|r| r.declarations)
+        .collect()
+}
+
+fn named_color(name: &str) -> Option<Color> {
+    let (r, g, b, a) = match name.to_ascii_lowercase().as_str() {
+        "black" => (0, 0, 0, 255),
+        "white" => (255, 255, 255, 255),
+        "red" => (255, 0, 0, 255),
+        "green" => (0, 128, 0, 255),
+        "blue" => (0, 0, 255, 255),
+        "gray" | "grey" => (128, 128, 128, 255),
+        "yellow" => (255, 255, 0, 255),
+        "orange" => (255, 165, 0, 255),
+        "purple" => (128, 0, 128, 255),
+        "transparent" => (0, 0, 0, 0),
+        _ => return None,
+    };
+    Some(Color { r, g, b, a })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +357,29 @@ mod tests {
         assert_eq!(
             rule.declarations[2].value,
             Value::Keyword("block".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_short_hex_and_named_colors() {
+        let decls = parse_inline_declarations("color: #f0a; background: white;");
+        assert_eq!(
+            decls[0].value,
+            Value::Color(Color {
+                r: 255,
+                g: 0,
+                b: 170,
+                a: 255
+            })
+        );
+        assert_eq!(
+            decls[1].value,
+            Value::Color(Color {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            })
         );
     }
 }

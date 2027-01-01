@@ -67,6 +67,11 @@ fn specified_values(elem: &ElementData, stylesheet: &Stylesheet) -> PropertyMap 
             values.insert(decl.name.clone(), decl.value.clone());
         }
     }
+    if let Some(inline_css) = elem.attr("style") {
+        for decl in crate::css::parse_inline_declarations(inline_css) {
+            values.insert(decl.name, decl.value);
+        }
+    }
     values
 }
 
