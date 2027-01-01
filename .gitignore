@@ -7,6 +7,7 @@
 *.ppm
 *.log
 .rustium_session
+.rustium_bookmarks
 
 # macOS
 .DS_Store

@@ -167,11 +167,33 @@ const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_HEIGHT;
 const TAB_WIDTH: f32 = 176.0;
 const TAB_START_X: f32 = 42.0;
 
-const BOOKMARKS: &[(&str, &str)] = &[
-    ("GitHub", "https://github.com"),
-    ("Gmail", "https://mail.google.com"),
-    ("Rust", "https://www.rust-lang.org"),
-];
+const BOOKMARKS_FILE: &str = ".rustium_bookmarks";
+
+fn load_bookmarks() -> Vec<(String, String)> {
+    fs::read_to_string(BOOKMARKS_FILE)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter_map(|line| {
+                    let (label, url) = line.split_once('\t')?;
+                    Some((label.to_string(), url.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_bookmarks(bookmarks: &[(String, String)]) {
+    let data: Vec<String> = bookmarks
+        .iter()
+        .map(|(label, url)| format!("{label}\t{url}"))
+        .collect();
+    if data.is_empty() {
+        let _ = fs::remove_file(BOOKMARKS_FILE);
+    } else {
+        let _ = fs::write(BOOKMARKS_FILE, data.join("\n"));
+    }
+}
 
 fn render_page(
     base_url: &str,
@@ -884,6 +906,7 @@ fn draw_chrome_for_snapshot(url: &str, width: f32, height: f32, theme: Theme) ->
         upload_buf: Vec::new(),
         scroll_y: 0.0,
         modifiers: Modifiers::default(),
+        bookmarks: Vec::new(),
         width,
         height,
         css_source: String::new(),
@@ -1104,6 +1127,18 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
     blit_svg(&mut bar, ox + 10.0, oy + 7.0, lock_svg.as_bytes());
     let _ = https_green;
 
+    let star_x = ox + ow - 26.0;
+    let is_bookmarked = !active_tab.url.starts_with("about:")
+        && app.bookmarks.iter().any(|(_, u)| u == &active_tab.url);
+    let star_svg = if is_bookmarked {
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#fdd663"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>"##
+    } else {
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#9aa0a6" stroke-width="2" stroke-linejoin="round"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>"##
+    };
+    if !is_empty {
+        blit_svg(&mut bar, star_x, oy + 7.0, star_svg.as_bytes());
+    }
+
     let avatar_x = app.width - 62.0;
     fill_rounded_rect(
         &mut bar,
@@ -1181,7 +1216,7 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         divider,
         Rect { x: 34.0, y: bm_y + 6.0, width: 1.0, height: 14.0 },
     ));
-    for (i, (label, _)) in BOOKMARKS.iter().enumerate() {
+    for (i, (label, _)) in app.bookmarks.iter().enumerate() {
         let bx = 46.0 + i as f32 * 82.0;
         let hovered = (bm_y..CHROME_HEIGHT).contains(&hover_y) && hover_x >= bx && hover_x <= bx + 74.0;
         if hovered {
@@ -1193,7 +1228,7 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             );
         }
         bar.paint_item(&DisplayCommand::DrawText(
-            (*label).to_string(),
+            label.clone(),
             text_dark,
             Rect { x: bx + 6.0, y: bm_y + 6.0, width: 64.0, height: 14.0 },
         ));
@@ -1357,6 +1392,7 @@ struct BrowserApp {
     upload_buf: Vec<u8>,
     scroll_y: f32,
     modifiers: Modifiers,
+    bookmarks: Vec<(String, String)>,
     width: f32,
     height: f32,
     css_source: String,
@@ -1704,7 +1740,7 @@ impl ApplicationHandler for BrowserApp {
                             let close_x = tx + TAB_WIDTH - 22.0;
                             if logical_x >= close_x && logical_x <= tx + TAB_WIDTH - 4.0 {
                                 if self.tabs.len() == 1 {
-                                    save_session(&self.tabs);
+                                    let _ = fs::remove_file(SESSION_FILE);
                                     event_loop.exit();
                                     return;
                                 }
@@ -1809,6 +1845,26 @@ impl ApplicationHandler for BrowserApp {
                         self.site_info_open = !self.site_info_open;
                         self.settings_open = false;
                         self.address_focused = false;
+                    } else if logical_x >= self.width - 104.0 && logical_x <= self.width - 74.0 && !self.address_bar.is_empty() {
+                        let url = self.tabs[self.active_tab].url.clone();
+                        if !url.starts_with("about:") {
+                            if let Some(pos) = self.bookmarks.iter().position(|(_, u)| u == &url) {
+                                self.bookmarks.remove(pos);
+                            } else {
+                                let label: String = url
+                                    .trim_start_matches("https://")
+                                    .trim_start_matches("http://")
+                                    .split('/')
+                                    .next()
+                                    .unwrap_or(&url)
+                                    .chars()
+                                    .take(12)
+                                    .collect();
+                                self.bookmarks.push((label, url));
+                            }
+                            save_bookmarks(&self.bookmarks);
+                            self.chrome_dirty = true;
+                        }
                     } else if logical_x >= 96.0 && logical_x <= self.width - 74.0 {
                         self.site_info_open = false;
                         self.address_focused = true;
@@ -1824,7 +1880,7 @@ impl ApplicationHandler for BrowserApp {
                 } else if logical_y < CHROME_HEIGHT {
                     self.address_focused = false;
                     self.sel_anchor = None;
-                    for (i, (_, bm_url)) in BOOKMARKS.iter().enumerate() {
+                    for (i, (_, bm_url)) in self.bookmarks.iter().enumerate() {
                         let bx = 46.0 + i as f32 * 82.0;
                         if logical_x >= bx - 4.0 && logical_x <= bx + 72.0 {
                             let url = (*bm_url).to_string();
@@ -2121,6 +2177,31 @@ impl ApplicationHandler for BrowserApp {
                             w.request_redraw();
                         }
                     }
+                    Key::Character(ref ch) if ctrl_or_cmd && ch.eq_ignore_ascii_case("w") => {
+                        if self.tabs.len() == 1 {
+                            let _ = fs::remove_file(SESSION_FILE);
+                            event_loop.exit();
+                            return;
+                        }
+                        self.tabs.remove(self.active_tab);
+                        if self.active_tab >= self.tabs.len() {
+                            self.active_tab = self.tabs.len() - 1;
+                        }
+                        let u = self.tabs[self.active_tab].url.clone();
+                        self.address_bar = if u == "about:newtab" {
+                            String::new()
+                        } else {
+                            u.clone()
+                        };
+                        self.cursor_idx = self.address_bar.chars().count();
+                        self.sel_anchor = None;
+                        self.scroll_y = 0.0;
+                        self.chrome_dirty = true;
+                        if let Some(w) = &self.window {
+                            w.set_title(&format!("Rustium — {u}"));
+                            w.request_redraw();
+                        }
+                    }
                     Key::Character(ref ch) if ctrl_or_cmd && ch.eq_ignore_ascii_case("t") => {
                         self.chrome_dirty = true;
                         let blank = render_new_tab(self.width, self.height);
@@ -2201,13 +2282,27 @@ impl ApplicationHandler for BrowserApp {
                         if self.upload_buf.capacity() < needed {
                             self.upload_buf.reserve(needed - self.upload_buf.capacity());
                         }
-                        let white = [255u8, 255, 255, 255];
+                        let is_dark_page = self.tabs[self.active_tab].url == "about:newtab"
+                            || self.tabs[self.active_tab].url.starts_with("rustium://");
+                        let pad_color = if is_dark_page {
+                            let bg = self.theme.tab_strip_bg();
+                            [bg.r, bg.g, bg.b, 255]
+                        } else {
+                            [255u8, 255, 255, 255]
+                        };
+                        let pad_px = if bgra {
+                            [pad_color[2], pad_color[1], pad_color[0], 255]
+                        } else {
+                            pad_color
+                        };
                         let scroll = self.scroll_y as usize;
                         let chrome_h = CHROME_HEIGHT as usize;
                         let cw = canvas.width;
                         let ch = canvas.height;
                         let bw = bar_canvas.width;
-                        let sx_lut: Vec<usize> = (0..dst_w).map(|x| (x * cw) / dst_w).collect();
+                        let log_w = self.width.max(1.0) as usize;
+                        let log_h = self.height.max(1.0) as usize;
+                        let sx_lut: Vec<usize> = (0..dst_w).map(|x| (x * log_w) / dst_w).collect();
 
                         let mut menu_overlay: Option<(f32, f32, Canvas)> = None;
                         if !self.restore_urls.is_empty() && !self.settings_open && !self.site_info_open {
@@ -2322,7 +2417,7 @@ impl ApplicationHandler for BrowserApp {
                         };
 
                         for y in 0..dst_h {
-                            let sy = (y * ch) / dst_h;
+                            let sy = (y * log_h) / dst_h;
                             if sy < chrome_h {
                                 let row_off = sy * bw;
                                 for &sx in &sx_lut {
@@ -2347,6 +2442,26 @@ impl ApplicationHandler for BrowserApp {
                             } else if sy + scroll < ch {
                                 let row_off = (sy + scroll) * cw;
                                 for &sx in &sx_lut {
+                                    if sx >= cw {
+                                        let bg_px = Color { r: pad_color[0], g: pad_color[1], b: pad_color[2], a: 255 };
+                                        let px = if let Some((mx, my, ref mc)) = menu_overlay {
+                                            let mx = mx as usize;
+                                            let my = my as usize;
+                                            if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
+                                                blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
+                                            } else {
+                                                bg_px
+                                            }
+                                        } else {
+                                            bg_px
+                                        };
+                                        if bgra {
+                                            self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
+                                        } else {
+                                            self.upload_buf.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+                                        }
+                                        continue;
+                                    }
                                     let bg_px = canvas.pixels[row_off + sx];
                                     let px = if let Some((mx, my, ref mc)) = menu_overlay {
                                         let mx = mx as usize;
@@ -2367,7 +2482,7 @@ impl ApplicationHandler for BrowserApp {
                                 }
                             } else {
                                 for _ in 0..dst_w {
-                                    self.upload_buf.extend_from_slice(&white);
+                                    self.upload_buf.extend_from_slice(&pad_px);
                                 }
                             }
                         }
@@ -2473,6 +2588,7 @@ fn run_gui(
         tabs: vec![Tab::new(title, canvas, links)],
         active_tab: 0,
         modifiers: Modifiers::default(),
+        bookmarks: load_bookmarks(),
         width,
         height,
         css_source,
