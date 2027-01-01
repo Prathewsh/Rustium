@@ -1692,9 +1692,18 @@ impl ApplicationHandler for BrowserApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let title = self.tabs[self.active_tab].url.clone();
-            let attrs = Window::default_attributes()
+            let mut attrs = Window::default_attributes()
                 .with_title(format!("Rustium — {title}"))
                 .with_inner_size(LogicalSize::new(self.width as f64, self.height as f64));
+            if let Some(logo) = rustium_logo() {
+                let mut rgba = Vec::with_capacity(logo.pixels.len() * 4);
+                for px in &logo.pixels {
+                    rgba.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+                }
+                if let Ok(icon) = winit::window::Icon::from_rgba(rgba, logo.width as u32, logo.height as u32) {
+                    attrs = attrs.with_window_icon(Some(icon));
+                }
+            }
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
             window.focus_window();
             let size = window.inner_size();

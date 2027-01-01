@@ -86,7 +86,7 @@ mod tests {
             reply,
             RendererToBrowser::FrameCommitted {
                 root_width: 800.0,
-                root_height: 0.0,
+                root_height: 22.0,
                 script_results: vec![r#"String("Hello Rustium")"#.to_string()],
             }
         );
