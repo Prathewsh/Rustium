@@ -239,15 +239,15 @@ fn render_new_tab(width: f32, height: f32) -> Canvas {
     let h = height as usize;
     let mut canvas = Canvas::new(w, h);
     let bg = Color {
-        r: 34,
-        g: 60,
-        b: 55,
+        r: 25,
+        g: 26,
+        b: 26,
         a: 255,
     };
     let fg = Color {
-        r: 120,
-        g: 213,
-        b: 200,
+        r: 33,
+        g: 34,
+        b: 35,
         a: 255,
     };
     canvas.paint_item(&DisplayCommand::SolidColor(
