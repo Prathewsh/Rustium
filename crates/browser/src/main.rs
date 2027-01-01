@@ -1410,7 +1410,11 @@ impl ApplicationHandler for BrowserApp {
                                 if self.active_tab >= self.tabs.len() {
                                     self.active_tab = self.tabs.len() - 1;
                                 }
-                                self.address_bar = self.tabs[self.active_tab].url.clone();
+                                self.address_bar = if self.tabs[self.active_tab].url == "about:newtab" {
+                                    String::new()
+                                } else {
+                                    self.tabs[self.active_tab].url.clone()
+                                };
                                 self.cursor_idx = self.address_bar.chars().count();
                                 self.sel_anchor = None;
                                 self.scroll_y = 0.0;
@@ -1419,7 +1423,11 @@ impl ApplicationHandler for BrowserApp {
                                 }
                             } else {
                                 self.active_tab = idx;
-                                self.address_bar = self.tabs[idx].url.clone();
+                                self.address_bar = if self.tabs[idx].url == "about:newtab" {
+                                    String::new()
+                                } else {
+                                    self.tabs[idx].url.clone()
+                                };
                                 self.cursor_idx = self.address_bar.chars().count();
                                 self.sel_anchor = None;
                                 self.scroll_y = 0.0;
@@ -1441,7 +1449,11 @@ impl ApplicationHandler for BrowserApp {
                             tab.url = url.clone();
                             tab.canvas = canvas;
                             tab.links = links;
-                            self.address_bar = url.clone();
+                            self.address_bar = if url == "about:newtab" {
+                                String::new()
+                            } else {
+                                url.clone()
+                            };
                             self.cursor_idx = self.address_bar.chars().count();
                             self.scroll_y = 0.0;
                             if let Some(w) = &self.window {
@@ -1460,7 +1472,11 @@ impl ApplicationHandler for BrowserApp {
                             tab.url = url.clone();
                             tab.canvas = canvas;
                             tab.links = links;
-                            self.address_bar = url.clone();
+                            self.address_bar = if url == "about:newtab" {
+                                String::new()
+                            } else {
+                                url.clone()
+                            };
                             self.cursor_idx = self.address_bar.chars().count();
                             self.scroll_y = 0.0;
                             if let Some(w) = &self.window {
@@ -1505,7 +1521,11 @@ impl ApplicationHandler for BrowserApp {
                         let bx = 46.0 + i as f32 * 82.0;
                         if logical_x >= bx - 4.0 && logical_x <= bx + 72.0 {
                             let url = (*bm_url).to_string();
-                            self.address_bar = url.clone();
+                            self.address_bar = if url == "about:newtab" {
+                                String::new()
+                            } else {
+                                url.clone()
+                            };
                             self.cursor_idx = self.address_bar.chars().count();
                             self.scroll_y = 0.0;
                             if let Ok(html_src) = load_source(&url) {
@@ -1712,7 +1732,11 @@ impl ApplicationHandler for BrowserApp {
                     Key::Named(NamedKey::Tab) if ctrl_or_cmd => {
                         self.chrome_dirty = true;
                         self.active_tab = (self.active_tab + 1) % self.tabs.len();
-                        self.address_bar = self.tabs[self.active_tab].url.clone();
+                        self.address_bar = if self.tabs[self.active_tab].url == "about:newtab" {
+                            String::new()
+                        } else {
+                            self.tabs[self.active_tab].url.clone()
+                        };
                         self.cursor_idx = self.address_bar.chars().count();
                         self.sel_anchor = None;
                         if let Some(w) = &self.window {
