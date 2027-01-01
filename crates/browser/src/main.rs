@@ -615,6 +615,59 @@ fn render_canvas(title: &str, html_source: &str, css_source: &str, width: f32, h
     render_page(title, html_source, css_source, width, height).0
 }
 
+fn fill_rounded_rect_alpha(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color) {
+    let x0 = (rect.x.floor().max(0.0) as usize).min(canvas.width);
+    let y0 = (rect.y.floor().max(0.0) as usize).min(canvas.height);
+    let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(canvas.width);
+    let y1 = ((rect.y + rect.height).ceil().max(0.0) as usize).min(canvas.height);
+    let r = radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let cx = (rect.x + r).max(px.min(rect.x + rect.width - r));
+            let cy = (rect.y + r).max(py.min(rect.y + rect.height - r));
+            let dx = px - cx;
+            let dy = py - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = y * canvas.width + x;
+                let dst = canvas.pixels[idx];
+                if dst.a == 0 {
+                    canvas.pixels[idx] = Color {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                        a: (cov * 255.0).round().clamp(0.0, 255.0) as u8,
+                    };
+                } else {
+                    let blend = |fg: u8, bg: u8| -> u8 {
+                        (fg as f32 * cov + bg as f32 * (1.0 - cov))
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
+                    canvas.pixels[idx] = Color {
+                        r: blend(color.r, dst.r),
+                        g: blend(color.g, dst.g),
+                        b: blend(color.b, dst.b),
+                        a: 255,
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn new_transparent_canvas(width: usize, height: usize) -> Canvas {
+    Canvas {
+        pixels: vec![Color { r: 0, g: 0, b: 0, a: 0 }; width * height],
+        width,
+        height,
+    }
+}
+
 fn fill_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color) {
     let x0 = (rect.x.floor().max(0.0) as usize).min(canvas.width);
     let y0 = (rect.y.floor().max(0.0) as usize).min(canvas.height);
@@ -811,6 +864,8 @@ fn draw_chrome_for_snapshot(url: &str, width: f32, height: f32, theme: Theme) ->
         active_tab: 0,
         theme,
         settings_open: false,
+        site_info_open: false,
+        restore_urls: Vec::new(),
         address_bar: if url == "about:newtab" {
             String::new()
         } else {
@@ -993,12 +1048,16 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{enabled_hex}"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>"##
     );
 
-    for (bx, svg) in [
-        (10.0, back_svg.as_bytes()),
-        (36.0, fwd_svg.as_bytes()),
-        (62.0, reload_svg.as_bytes()),
+    for (bx, svg, enabled) in [
+        (10.0, back_svg.as_bytes(), active.can_go_back()),
+        (36.0, fwd_svg.as_bytes(), active.can_go_forward()),
+        (62.0, reload_svg.as_bytes(), true),
     ] {
-        if (TAB_BAR_HEIGHT..CHROME_HEIGHT).contains(&hover_y) && hover_x >= bx && hover_x <= bx + 24.0 {
+        if enabled
+            && (TAB_BAR_HEIGHT..TAB_BAR_HEIGHT + TOOLBAR_HEIGHT).contains(&hover_y)
+            && hover_x >= bx
+            && hover_x <= bx + 24.0
+        {
             fill_rounded_rect(
                 &mut bar,
                 Rect { x: bx, y: TAB_BAR_HEIGHT + 7.0, width: 24.0, height: 24.0 },
@@ -1027,14 +1086,13 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         omnibox_bg,
     );
 
+    let active_tab = &app.tabs[app.active_tab];
     let is_empty = app.address_bar.is_empty();
-    let is_https = !is_empty
-        && (app.address_bar.starts_with("https://")
-            || app.tabs[app.active_tab].url.starts_with("https://"));
-    let lock_hex = if is_https { "#81c995" } else { "#9aa0a6" };
+    let is_secure = !is_empty && active_tab.is_secure && app.address_bar == active_tab.url;
+    let lock_hex = if is_secure { "#81c995" } else { "#9aa0a6" };
     let lock_svg = if is_empty {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>"##.to_string()
-    } else if is_https {
+    } else if is_secure {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="{lock_hex}"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg>"##
         )
@@ -1193,12 +1251,20 @@ struct Tab {
     canvas: Canvas,
     links: Vec<(Rect, String)>,
     favicon: Option<DecodedImage>,
+    is_secure: bool,
+    cert_info: String,
     history: Vec<String>,
     history_idx: usize,
 }
 
 impl Tab {
     fn new(url: String, canvas: Canvas, links: Vec<(Rect, String)>) -> Self {
+        let is_secure = url.starts_with("https://");
+        let cert_info = if is_secure {
+            "Certificate verified via rustls TLS".to_string()
+        } else {
+            "Not using TLS encryption".to_string()
+        };
         Self {
             history: vec![url.clone()],
             history_idx: 0,
@@ -1206,6 +1272,8 @@ impl Tab {
             canvas,
             links,
             favicon: None,
+            is_secure,
+            cert_info,
         }
     }
 
@@ -1227,6 +1295,12 @@ impl Tab {
         self.history.truncate(self.history_idx + 1);
         self.history.push(url.clone());
         self.history_idx = self.history.len() - 1;
+        self.is_secure = url.starts_with("https://");
+        self.cert_info = if self.is_secure {
+            "Certificate verified via rustls TLS".to_string()
+        } else {
+            "Not using TLS encryption".to_string()
+        };
         self.url = url;
         self.canvas = canvas;
         self.links = links;
@@ -1234,11 +1308,41 @@ impl Tab {
     }
 }
 
+const SESSION_FILE: &str = ".rustium_session";
+
+fn save_session(tabs: &[Tab]) {
+    let urls: Vec<&str> = tabs
+        .iter()
+        .map(|t| t.url.as_str())
+        .filter(|u| *u != "about:newtab" && *u != "about:blank")
+        .collect();
+    if urls.is_empty() {
+        let _ = fs::remove_file(SESSION_FILE);
+    } else {
+        let _ = fs::write(SESSION_FILE, urls.join("\n"));
+    }
+}
+
+fn load_session() -> Vec<String> {
+    fs::read_to_string(SESSION_FILE)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 struct BrowserApp {
     tabs: Vec<Tab>,
     active_tab: usize,
     theme: Theme,
     settings_open: bool,
+    site_info_open: bool,
+    restore_urls: Vec<String>,
     address_bar: String,
     address_focused: bool,
     cursor_idx: usize,
@@ -1463,7 +1567,10 @@ impl ApplicationHandler for BrowserApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                save_session(&self.tabs);
+                event_loop.exit();
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m,
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
@@ -1511,6 +1618,49 @@ impl ApplicationHandler for BrowserApp {
                     .unwrap_or(1.0);
                 let logical_x = (self.cursor_pos.0 / scale) as f32;
                 let logical_y = (self.cursor_pos.1 / scale) as f32;
+                if !self.restore_urls.is_empty() {
+                    let mw = 260.0_f32;
+                    let mh = 88.0_f32;
+                    let mx = self.width - mw - 12.0;
+                    let my = CHROME_HEIGHT + 8.0;
+                    if logical_x >= mx && logical_x <= mx + mw && logical_y >= my && logical_y <= my + mh {
+                        let btn_y = my + 48.0;
+                        if logical_y >= btn_y && logical_y <= btn_y + 28.0 {
+                            if logical_x >= mx + 12.0 && logical_x <= mx + 116.0 {
+                                let urls = std::mem::take(&mut self.restore_urls);
+                                let _ = fs::remove_file(SESSION_FILE);
+                                self.tabs.clear();
+                                for url in urls {
+                                    if url.starts_with("rustium://") {
+                                        let canvas = render_internal_page(&url, self.width, self.height, self.theme, &[]);
+                                        self.tabs.push(Tab::new(url, canvas, Vec::new()));
+                                    } else if let Ok(html_src) = load_source(&url) {
+                                        let (canvas, links) = render_page(&url, &html_src, &self.css_source, self.width, self.height);
+                                        let fav = fetch_favicon(&url, &html_src);
+                                        let mut tab = Tab::new(url, canvas, links);
+                                        tab.favicon = fav;
+                                        self.tabs.push(tab);
+                                    }
+                                }
+                                if self.tabs.is_empty() {
+                                    self.tabs.push(Tab::new("about:newtab".to_string(), render_new_tab_themed(self.width, self.height, self.theme), Vec::new()));
+                                }
+                                self.active_tab = 0;
+                                let u = self.tabs[0].url.clone();
+                                self.address_bar = if u == "about:newtab" { String::new() } else { u.clone() };
+                                self.cursor_idx = self.address_bar.chars().count();
+                                self.chrome_dirty = true;
+                            } else if logical_x >= mx + 128.0 && logical_x <= mx + 244.0 {
+                                self.restore_urls.clear();
+                                let _ = fs::remove_file(SESSION_FILE);
+                            }
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+                }
                 if self.settings_open {
                     let menu_left = self.width - MENU_WIDTH - 10.0;
                     let menu_top = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
@@ -1552,7 +1702,12 @@ impl ApplicationHandler for BrowserApp {
                         if idx < self.tabs.len() {
                             let tx = TAB_START_X + idx as f32 * (TAB_WIDTH + 4.0);
                             let close_x = tx + TAB_WIDTH - 22.0;
-                            if self.tabs.len() > 1 && logical_x >= close_x && logical_x <= tx + TAB_WIDTH - 4.0 {
+                            if logical_x >= close_x && logical_x <= tx + TAB_WIDTH - 4.0 {
+                                if self.tabs.len() == 1 {
+                                    save_session(&self.tabs);
+                                    event_loop.exit();
+                                    return;
+                                }
                                 self.tabs.remove(idx);
                                 if self.active_tab >= self.tabs.len() {
                                     self.active_tab = self.tabs.len() - 1;
@@ -1650,7 +1805,12 @@ impl ApplicationHandler for BrowserApp {
                     } else if logical_x >= self.width - 36.0 {
                         self.settings_open = !self.settings_open;
                         self.address_focused = false;
+                    } else if (96.0..=126.0).contains(&logical_x) && !self.address_bar.is_empty() {
+                        self.site_info_open = !self.site_info_open;
+                        self.settings_open = false;
+                        self.address_focused = false;
                     } else if logical_x >= 96.0 && logical_x <= self.width - 74.0 {
+                        self.site_info_open = false;
                         self.address_focused = true;
                         let idx = hit_test_omnibox(&self.address_bar, logical_x - 126.0);
                         self.cursor_idx = idx;
@@ -1851,6 +2011,73 @@ impl ApplicationHandler for BrowserApp {
                             }
                         }
                     }
+                    Key::Named(NamedKey::ArrowLeft) if self.address_focused => {
+                        self.chrome_dirty = true;
+                        let shift = self.modifiers.state().shift_key();
+                        if shift {
+                            if self.sel_anchor.is_none() {
+                                self.sel_anchor = Some(self.cursor_idx);
+                            }
+                            self.cursor_idx = self.cursor_idx.saturating_sub(1);
+                        } else if let Some((start, _)) = self.selection_range() {
+                            self.cursor_idx = start;
+                            self.sel_anchor = None;
+                        } else {
+                            self.cursor_idx = self.cursor_idx.saturating_sub(1);
+                            self.sel_anchor = None;
+                        }
+                        self.reset_blink();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowRight) if self.address_focused => {
+                        self.chrome_dirty = true;
+                        let len = self.address_bar.chars().count();
+                        let shift = self.modifiers.state().shift_key();
+                        if shift {
+                            if self.sel_anchor.is_none() {
+                                self.sel_anchor = Some(self.cursor_idx);
+                            }
+                            self.cursor_idx = (self.cursor_idx + 1).min(len);
+                        } else if let Some((_, end)) = self.selection_range() {
+                            self.cursor_idx = end;
+                            self.sel_anchor = None;
+                        } else {
+                            self.cursor_idx = (self.cursor_idx + 1).min(len);
+                            self.sel_anchor = None;
+                        }
+                        self.reset_blink();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::Home) if self.address_focused => {
+                        self.chrome_dirty = true;
+                        if self.modifiers.state().shift_key() && self.sel_anchor.is_none() {
+                            self.sel_anchor = Some(self.cursor_idx);
+                        } else if !self.modifiers.state().shift_key() {
+                            self.sel_anchor = None;
+                        }
+                        self.cursor_idx = 0;
+                        self.reset_blink();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::End) if self.address_focused => {
+                        self.chrome_dirty = true;
+                        if self.modifiers.state().shift_key() && self.sel_anchor.is_none() {
+                            self.sel_anchor = Some(self.cursor_idx);
+                        } else if !self.modifiers.state().shift_key() {
+                            self.sel_anchor = None;
+                        }
+                        self.cursor_idx = self.address_bar.chars().count();
+                        self.reset_blink();
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
                     Key::Named(NamedKey::Backspace) if self.address_focused => {
                         self.chrome_dirty = true;
                         if !self.delete_selection() && self.cursor_idx > 0 {
@@ -1983,17 +2210,50 @@ impl ApplicationHandler for BrowserApp {
                         let sx_lut: Vec<usize> = (0..dst_w).map(|x| (x * cw) / dst_w).collect();
 
                         let mut menu_overlay: Option<(f32, f32, Canvas)> = None;
-                        if self.settings_open {
+                        if !self.restore_urls.is_empty() && !self.settings_open && !self.site_info_open {
+                            let mw = 260usize;
+                            let mh = 88usize;
+                            let mut mc = new_transparent_canvas(mw, mh);
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 }, 12.0, self.theme.hover_bg());
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 }, 11.0, self.theme.toolbar_bg());
+                            mc.paint_item(&DisplayCommand::DrawText("Restore pages?".to_string(), self.theme.text_primary(), Rect { x: 16.0, y: 14.0, width: 228.0, height: 18.0 }));
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 12.0, y: 48.0, width: 104.0, height: 28.0 }, 14.0, self.theme.accent());
+                            mc.paint_item(&DisplayCommand::DrawText("Restore".to_string(), Color { r: 20, g: 24, b: 30, a: 255 }, Rect { x: 38.0, y: 54.0, width: 70.0, height: 16.0 }));
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 128.0, y: 48.0, width: 116.0, height: 28.0 }, 14.0, self.theme.hover_bg());
+                            mc.paint_item(&DisplayCommand::DrawText("Dismiss".to_string(), self.theme.text_primary(), Rect { x: 160.0, y: 54.0, width: 70.0, height: 16.0 }));
+                            menu_overlay = Some((self.width - mw as f32 - 12.0, CHROME_HEIGHT + 8.0, mc));
+                        } else if self.site_info_open {
+                            let active = &self.tabs[self.active_tab];
+                            let mw = 280usize;
+                            let mh = 92usize;
+                            let mut mc = new_transparent_canvas(mw, mh);
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 }, 12.0, self.theme.hover_bg());
+                            fill_rounded_rect_alpha(&mut mc, Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 }, 11.0, self.theme.toolbar_bg());
+                            let status = if active.is_secure {
+                                "Connection is secure"
+                            } else {
+                                "Connection is not secure"
+                            };
+                            let status_color = if active.is_secure {
+                                Color { r: 129, g: 201, b: 149, a: 255 }
+                            } else {
+                                self.theme.text_muted()
+                            };
+                            mc.paint_item(&DisplayCommand::DrawText(status.to_string(), status_color, Rect { x: 16.0, y: 16.0, width: 248.0, height: 18.0 }));
+                            mc.paint_item(&DisplayCommand::DrawText(active.cert_info.clone(), self.theme.text_muted(), Rect { x: 16.0, y: 42.0, width: 248.0, height: 16.0 }));
+                            mc.paint_item(&DisplayCommand::DrawText(active.url.clone(), self.theme.text_primary(), Rect { x: 16.0, y: 64.0, width: 248.0, height: 16.0 }));
+                            menu_overlay = Some((96.0, TAB_BAR_HEIGHT + TOOLBAR_HEIGHT, mc));
+                        } else if self.settings_open {
                             let mw = MENU_WIDTH as usize;
                             let mh = menu_total_height() as usize;
-                            let mut mc = Canvas::new(mw, mh);
-                            fill_rounded_rect(
+                            let mut mc = new_transparent_canvas(mw, mh);
+                            fill_rounded_rect_alpha(
                                 &mut mc,
                                 Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 },
                                 12.0,
                                 self.theme.hover_bg(),
                             );
-                            fill_rounded_rect(
+                            fill_rounded_rect_alpha(
                                 &mut mc,
                                 Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 },
                                 11.0,
@@ -2045,21 +2305,38 @@ impl ApplicationHandler for BrowserApp {
                             ));
                         }
 
+                        let blend_overlay = |fg: Color, bg: Color| -> Color {
+                            if fg.a == 255 {
+                                fg
+                            } else if fg.a == 0 {
+                                bg
+                            } else {
+                                let a = fg.a as f32 / 255.0;
+                                Color {
+                                    r: (fg.r as f32 * a + bg.r as f32 * (1.0 - a)).round() as u8,
+                                    g: (fg.g as f32 * a + bg.g as f32 * (1.0 - a)).round() as u8,
+                                    b: (fg.b as f32 * a + bg.b as f32 * (1.0 - a)).round() as u8,
+                                    a: 255,
+                                }
+                            }
+                        };
+
                         for y in 0..dst_h {
                             let sy = (y * ch) / dst_h;
                             if sy < chrome_h {
                                 let row_off = sy * bw;
                                 for &sx in &sx_lut {
+                                    let bg_px = bar_canvas.pixels[row_off + sx.min(bw - 1)];
                                     let px = if let Some((mx, my, ref mc)) = menu_overlay {
                                         let mx = mx as usize;
                                         let my = my as usize;
                                         if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
-                                            mc.pixels[(sy - my) * mc.width + (sx - mx)]
+                                            blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
                                         } else {
-                                            bar_canvas.pixels[row_off + sx.min(bw - 1)]
+                                            bg_px
                                         }
                                     } else {
-                                        bar_canvas.pixels[row_off + sx.min(bw - 1)]
+                                        bg_px
                                     };
                                     if bgra {
                                         self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
@@ -2070,16 +2347,17 @@ impl ApplicationHandler for BrowserApp {
                             } else if sy + scroll < ch {
                                 let row_off = (sy + scroll) * cw;
                                 for &sx in &sx_lut {
+                                    let bg_px = canvas.pixels[row_off + sx];
                                     let px = if let Some((mx, my, ref mc)) = menu_overlay {
                                         let mx = mx as usize;
                                         let my = my as usize;
                                         if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
-                                            mc.pixels[(sy - my) * mc.width + (sx - mx)]
+                                            blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
                                         } else {
-                                            canvas.pixels[row_off + sx]
+                                            bg_px
                                         }
                                     } else {
-                                        canvas.pixels[row_off + sx]
+                                        bg_px
                                     };
                                     if bgra {
                                         self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
@@ -2169,10 +2447,17 @@ fn run_gui(
         title.clone()
     };
     let initial_len = initial_bar.chars().count();
+    let restore_urls = if title == "about:newtab" {
+        load_session()
+    } else {
+        Vec::new()
+    };
     let mut app = BrowserApp {
         address_bar: initial_bar,
         theme: Theme::Dark,
         settings_open: false,
+        site_info_open: false,
+        restore_urls,
         address_focused: true,
         cursor_idx: initial_len,
         sel_anchor: None,

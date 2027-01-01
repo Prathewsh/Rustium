@@ -6,6 +6,7 @@
 # Generated output
 *.ppm
 *.log
+.rustium_session
 
 # macOS
 .DS_Store
