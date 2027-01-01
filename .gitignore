@@ -1,0 +1,17 @@
+# Rust / Cargo
+/target/
+*.rs.bk
+*.pdb
+
+# Generated output
+*.ppm
+*.log
+
+# macOS
+.DS_Store
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
