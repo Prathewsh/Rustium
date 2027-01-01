@@ -1,0 +1,267 @@
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selector {
+    Simple(SimpleSelector),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimpleSelector {
+    pub tag_name: Option<String>,
+    pub id: Option<String>,
+    pub class: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Declaration {
+    pub name: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Keyword(String),
+    Length(f32, Unit),
+    Color(Color),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Px,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub type Specificity = (usize, usize, usize);
+
+impl Selector {
+    pub fn specificity(&self) -> Specificity {
+        let Selector::Simple(ref s) = *self;
+        let a = usize::from(s.id.is_some());
+        let b = s.class.len();
+        let c = usize::from(s.tag_name.is_some());
+        (a, b, c)
+    }
+}
+
+pub fn parse(source: &str) -> Stylesheet {
+    let mut parser = Parser {
+        pos: 0,
+        input: source,
+    };
+    Stylesheet {
+        rules: parser.parse_rules(),
+    }
+}
+
+struct Parser<'a> {
+    pos: usize,
+    input: &'a str,
+}
+
+impl<'a> Parser<'a> {
+    fn parse_rules(&mut self) -> Vec<Rule> {
+        let mut rules = Vec::new();
+        loop {
+            self.consume_whitespace();
+            if self.eof() {
+                break;
+            }
+            rules.push(self.parse_rule());
+        }
+        rules
+    }
+
+    fn parse_rule(&mut self) -> Rule {
+        Rule {
+            selectors: self.parse_selectors(),
+            declarations: self.parse_declarations(),
+        }
+    }
+
+    fn parse_selectors(&mut self) -> Vec<Selector> {
+        let mut selectors = Vec::new();
+        loop {
+            selectors.push(Selector::Simple(self.parse_simple_selector()));
+            self.consume_whitespace();
+            match self.next_char() {
+                Some(',') => {
+                    self.pos += 1;
+                    self.consume_whitespace();
+                }
+                Some('{') | None => break,
+                Some(_) => break,
+            }
+        }
+        selectors.sort_by(|a, b| b.specificity().cmp(&a.specificity()));
+        selectors
+    }
+
+    fn parse_simple_selector(&mut self) -> SimpleSelector {
+        let mut selector = SimpleSelector::default();
+        while !self.eof() {
+            match self.next_char() {
+                Some('#') => {
+                    self.pos += 1;
+                    selector.id = Some(self.parse_identifier());
+                }
+                Some('.') => {
+                    self.pos += 1;
+                    selector.class.push(self.parse_identifier());
+                }
+                Some('*') => {
+                    self.pos += 1;
+                }
+                Some(c) if is_ident_char(c) => {
+                    selector.tag_name = Some(self.parse_identifier().to_ascii_lowercase());
+                }
+                _ => break,
+            }
+        }
+        selector
+    }
+
+    fn parse_declarations(&mut self) -> Vec<Declaration> {
+        let mut declarations = Vec::new();
+        self.consume_if('{');
+        loop {
+            self.consume_whitespace();
+            if self.eof() || self.next_char() == Some('}') {
+                self.consume_if('}');
+                break;
+            }
+            declarations.push(self.parse_declaration());
+        }
+        declarations
+    }
+
+    fn parse_declaration(&mut self) -> Declaration {
+        let name = self.parse_identifier().to_ascii_lowercase();
+        self.consume_whitespace();
+        self.consume_if(':');
+        self.consume_whitespace();
+        let value = self.parse_value();
+        self.consume_whitespace();
+        self.consume_if(';');
+        Declaration { name, value }
+    }
+
+    fn parse_value(&mut self) -> Value {
+        match self.next_char() {
+            Some('0'..='9') => self.parse_length(),
+            Some('#') => self.parse_color(),
+            _ => Value::Keyword(self.parse_identifier()),
+        }
+    }
+
+    fn parse_length(&mut self) -> Value {
+        let num_str = self.consume_while(|c| c.is_ascii_digit() || c == '.');
+        let num = num_str.parse::<f32>().unwrap_or(0.0);
+        let unit_str = self.parse_identifier().to_ascii_lowercase();
+        let unit = match unit_str.as_str() {
+            "px" | "" => Unit::Px,
+            _ => Unit::Px,
+        };
+        Value::Length(num, unit)
+    }
+
+    fn parse_color(&mut self) -> Value {
+        self.consume_if('#');
+        let hex = self.consume_while(|c| c.is_ascii_hexdigit());
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
+            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+            Value::Color(Color { r, g, b, a: 255 })
+        } else {
+            Value::Keyword(format!("#{hex}"))
+        }
+    }
+
+    fn parse_identifier(&mut self) -> String {
+        self.consume_while(is_ident_char)
+    }
+
+    fn next_char(&self) -> Option<char> {
+        self.input[self.pos..].chars().next()
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.input.len()
+    }
+
+    fn consume_if(&mut self, expected: char) -> bool {
+        if self.next_char() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_whitespace(&mut self) {
+        let _ = self.consume_while(char::is_whitespace);
+    }
+
+    fn consume_while<F>(&mut self, mut predicate: F) -> String
+    where
+        F: FnMut(char) -> bool,
+    {
+        let start = self.pos;
+        while let Some(c) = self.next_char() {
+            if !predicate(c) {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        self.input[start..self.pos].to_string()
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rule_with_length_color_and_keyword() {
+        let css = "h1.title#main { font-size: 24px; color: #ff00aa; display: block; }";
+        let sheet = parse(css);
+        assert_eq!(sheet.rules.len(), 1);
+        let rule = &sheet.rules[0];
+        assert_eq!(rule.selectors[0].specificity(), (1, 1, 1));
+        assert_eq!(rule.declarations.len(), 3);
+        assert_eq!(rule.declarations[0].value, Value::Length(24.0, Unit::Px));
+        assert_eq!(
+            rule.declarations[1].value,
+            Value::Color(Color {
+                r: 255,
+                g: 0,
+                b: 170,
+                a: 255
+            })
+        );
+        assert_eq!(
+            rule.declarations[2].value,
+            Value::Keyword("block".to_string())
+        );
+    }
+}

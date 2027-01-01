@@ -1,0 +1,7 @@
+[package]
+name = "rustium-v8"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustium-base = { path = "../base" }

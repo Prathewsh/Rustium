@@ -1,0 +1,8 @@
+[package]
+name = "rustium-blink"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustium-base = { path = "../base" }
+rustium-url = { path = "../url" }

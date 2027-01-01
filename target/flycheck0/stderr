@@ -1,0 +1,52 @@
+   0.033314662s  INFO prepare_target{force=false package_id=rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8) target="rustium_v8"}: cargo::core::compiler::fingerprint: fingerprint error for rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8)/Check { test: false }/TargetInner { name_inferred: true, ..: lib_target("rustium_v8", ["lib"], "/Users/macbook16/Documents/Rust/rustium/crates/v8/src/lib.rs", Edition2021) }
+   0.035447395s  INFO prepare_target{force=false package_id=rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8) target="rustium_v8"}: cargo::core::compiler::fingerprint:     err: failed to read `/Users/macbook16/Documents/Rust/rustium/target/debug/.fingerprint/rustium-v8-232d63b8f35b3301/lib-rustium_v8`
+
+Caused by:
+    No such file or directory (os error 2)
+
+Stack backtrace:
+   0: <std::backtrace::Backtrace>::create
+   1: <std::backtrace::Backtrace>::capture
+   2: cargo_util::paths::read_bytes
+   3: cargo_util::paths::read
+   4: cargo::core::compiler::fingerprint::_compare_old_fingerprint
+   5: cargo::core::compiler::fingerprint::prepare_target
+   6: cargo::core::compiler::compile
+   7: <cargo::core::compiler::build_runner::BuildRunner>::compile
+   8: cargo::ops::cargo_compile::compile_ws
+   9: cargo::ops::cargo_compile::compile_with_exec
+  10: cargo::ops::cargo_compile::compile
+  11: cargo::commands::check::exec
+  12: <cargo::cli::Exec>::exec
+  13: cargo::main
+  14: std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+  15: std::rt::lang_start::<()>::{closure#0}
+  16: std::rt::lang_start_internal
+  17: _main
+   0.080173593s  INFO prepare_target{force=false package_id=rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8) target="rustium_v8"}: cargo::core::compiler::fingerprint: fingerprint error for rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8)/Check { test: true }/TargetInner { name_inferred: true, ..: lib_target("rustium_v8", ["lib"], "/Users/macbook16/Documents/Rust/rustium/crates/v8/src/lib.rs", Edition2021) }
+   0.080196936s  INFO prepare_target{force=false package_id=rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8) target="rustium_v8"}: cargo::core::compiler::fingerprint:     err: failed to read `/Users/macbook16/Documents/Rust/rustium/target/debug/.fingerprint/rustium-v8-1f6a06b01e12dcb3/test-lib-rustium_v8`
+
+Caused by:
+    No such file or directory (os error 2)
+
+Stack backtrace:
+   0: <std::backtrace::Backtrace>::create
+   1: <std::backtrace::Backtrace>::capture
+   2: cargo_util::paths::read_bytes
+   3: cargo_util::paths::read
+   4: cargo::core::compiler::fingerprint::_compare_old_fingerprint
+   5: cargo::core::compiler::fingerprint::prepare_target
+   6: cargo::core::compiler::compile
+   7: <cargo::core::compiler::build_runner::BuildRunner>::compile
+   8: cargo::ops::cargo_compile::compile_ws
+   9: cargo::ops::cargo_compile::compile_with_exec
+  10: cargo::ops::cargo_compile::compile
+  11: cargo::commands::check::exec
+  12: <cargo::cli::Exec>::exec
+  13: cargo::main
+  14: std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+  15: std::rt::lang_start::<()>::{closure#0}
+  16: std::rt::lang_start_internal
+  17: _main
+    Checking rustium-v8 v0.1.0 (/Users/macbook16/Documents/Rust/rustium/crates/v8)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.85s
