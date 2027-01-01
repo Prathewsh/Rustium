@@ -43,3 +43,25 @@ pub fn create_ipc_pair() -> (
         },
     )
 }
+
+pub(crate) const MAX_DOCUMENT_MESSAGE: u64 = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+pub(crate) struct DocumentRequestRef<'a> {
+    pub dom: &'a rustium_blink::dom::Node,
+    pub page_scripts: &'a [String],
+    pub extension_scripts: &'a [&'a str],
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DocumentRequest {
+    pub dom: rustium_blink::dom::Node,
+    pub page_scripts: Vec<String>,
+    pub extension_scripts: Vec<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct DocumentReply {
+    pub dom: rustium_blink::dom::Node,
+    pub errors: Vec<String>,
+}

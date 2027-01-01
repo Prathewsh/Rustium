@@ -1,133 +1,75 @@
 use std::fmt;
 
+use url::Url;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gurl {
-    spec: String,
-    scheme: String,
-    host: String,
-    port: Option<u16>,
-    path: String,
-    query: Option<String>,
-    fragment: Option<String>,
-    is_valid: bool,
+    parsed: Result<Url, String>,
 }
 
 impl Gurl {
     pub fn parse(input: &str) -> Self {
-        let trimmed = input.trim();
-        let Some((scheme_raw, rest)) = trimmed.split_once(':') else {
-            return Self::invalid(trimmed);
-        };
-        let scheme = scheme_raw.to_ascii_lowercase();
-        if scheme.is_empty()
-            || !scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
-        {
-            return Self::invalid(trimmed);
-        }
-
-        let (rest_no_frag, fragment) = match rest.split_once('#') {
-            Some((before, frag)) => (before, Some(frag.to_string())),
-            None => (rest, None),
-        };
-        let (rest_no_query, query) = match rest_no_frag.split_once('?') {
-            Some((before, q)) => (before, Some(q.to_string())),
-            None => (rest_no_frag, None),
-        };
-
-        let (host, port, path) = if let Some(after_slashes) = rest_no_query.strip_prefix("//") {
-            let (authority, path_raw) = match after_slashes.find('/') {
-                Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
-                None => (after_slashes, "/"),
-            };
-            let (host_raw, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
-                if let Ok(p) = p_str.parse::<u16>() {
-                    (h, Some(p))
-                } else {
-                    (authority, None)
-                }
-            } else {
-                (authority, None)
-            };
-            (host_raw.to_ascii_lowercase(), port, path_raw.to_string())
-        } else {
-            (String::new(), None, rest_no_query.to_string())
-        };
-
+        let input = input.trim();
         Self {
-            spec: trimmed.to_string(),
-            scheme,
-            host,
-            port,
-            path,
-            query,
-            fragment,
-            is_valid: true,
+            parsed: Url::parse(input).map_err(|_| input.to_owned()),
         }
     }
 
     pub fn resolve(&self, relative: &str) -> Self {
-        if relative.contains("://") {
-            return Self::parse(relative);
-        }
-        if !self.is_valid {
-            return Self::invalid(relative);
-        }
-        let port_part = self.port.map(|p| format!(":{p}")).unwrap_or_default();
-        let origin = format!("{}://{}{}", self.scheme, self.host, port_part);
-        if relative.starts_with('/') {
-            return Self::parse(&format!("{origin}{relative}"));
-        }
-        let base_dir = match self.path.rfind('/') {
-            Some(idx) => &self.path[..=idx],
-            None => "/",
-        };
-        Self::parse(&format!("{origin}{base_dir}{relative}"))
-    }
-
-    fn invalid(spec: &str) -> Self {
+        let relative = relative.trim();
         Self {
-            spec: spec.to_string(),
-            scheme: String::new(),
-            host: String::new(),
-            port: None,
-            path: String::new(),
-            query: None,
-            fragment: None,
-            is_valid: false,
+            parsed: self
+                .parsed
+                .as_ref()
+                .ok()
+                .and_then(|base| base.join(relative).ok())
+                .ok_or_else(|| relative.to_owned()),
         }
     }
 
     pub fn is_valid(&self) -> bool {
-        self.is_valid
+        self.parsed.is_ok()
     }
+
     pub fn spec(&self) -> &str {
-        &self.spec
+        match &self.parsed {
+            Ok(url) => url.as_str(),
+            Err(input) => input,
+        }
     }
+
     pub fn scheme(&self) -> &str {
-        &self.scheme
+        self.parsed.as_ref().map_or("", Url::scheme)
     }
+
     pub fn host(&self) -> &str {
-        &self.host
+        self.parsed
+            .as_ref()
+            .ok()
+            .and_then(Url::host_str)
+            .unwrap_or("")
     }
+
     pub fn port(&self) -> Option<u16> {
-        self.port
+        self.parsed.as_ref().ok().and_then(Url::port)
     }
+
     pub fn path(&self) -> &str {
-        &self.path
+        self.parsed.as_ref().map_or("", Url::path)
     }
+
     pub fn query(&self) -> Option<&str> {
-        self.query.as_deref()
+        self.parsed.as_ref().ok().and_then(Url::query)
     }
+
     pub fn fragment(&self) -> Option<&str> {
-        self.fragment.as_deref()
+        self.parsed.as_ref().ok().and_then(Url::fragment)
     }
 }
 
 impl fmt::Display for Gurl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.spec)
+        f.write_str(self.spec())
     }
 }
 
@@ -161,7 +103,49 @@ mod tests {
     }
 
     #[test]
+    fn resolves_browser_url_references() {
+        let base = Gurl::parse("https://example.test/dir/page?old=1#old");
+        for (reference, expected) in [
+            ("../next", "https://example.test/next"),
+            ("?new=2", "https://example.test/dir/page?new=2"),
+            ("#top", "https://example.test/dir/page?old=1#top"),
+            ("", "https://example.test/dir/page?old=1"),
+            ("//cdn.example.test/a b", "https://cdn.example.test/a%20b"),
+            ("mailto:hello@example.test", "mailto:hello@example.test"),
+            (
+                "?url=http://other.test",
+                "https://example.test/dir/page?url=http://other.test",
+            ),
+        ] {
+            let resolved = base.resolve(reference);
+            assert!(resolved.is_valid(), "{reference}");
+            assert_eq!(resolved.spec(), expected);
+        }
+        assert!(!base.resolve("//").is_valid());
+        assert!(!Gurl::parse("invalid").resolve("next").is_valid());
+    }
+
+    #[test]
+    fn canonicalizes_web_urls() {
+        let url = Gurl::parse("HTTPS://BÜCHER.example:443/a/../b c");
+        assert_eq!(url.spec(), "https://xn--bcher-kva.example/b%20c");
+        assert_eq!(url.port(), None);
+
+        let ipv6 = Gurl::parse("http://[::1]:8080");
+        assert_eq!(ipv6.host(), "[::1]");
+        assert_eq!(ipv6.port(), Some(8080));
+        assert_eq!(ipv6.path(), "/");
+    }
+
+    #[test]
     fn rejects_invalid_url() {
-        assert!(!Gurl::parse("not a url").is_valid());
+        for input in [
+            "not a url",
+            "1http://example.test",
+            "http://",
+            "https://example.test:70000",
+        ] {
+            assert!(!Gurl::parse(input).is_valid(), "{input}");
+        }
     }
 }

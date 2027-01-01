@@ -8,12 +8,7 @@ pub struct DecodedImage {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let trimmed = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map(|i| &bytes[i..])
-        .unwrap_or(bytes);
-    if trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml") {
+    if is_svg(bytes) {
         return decode_svg(bytes);
     }
 
@@ -37,22 +32,43 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, String> {
     })
 }
 
+pub fn decode_favicon(bytes: &[u8], size: usize) -> Result<DecodedImage, String> {
+    if is_svg(bytes) {
+        return rasterize_svg(bytes, Some(size as f32));
+    }
+    decode(bytes)
+}
+
+fn is_svg(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let trimmed = bytes.trim_ascii_start();
+    trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml") || trimmed.starts_with(b"<!DOCTYPE svg")
+}
+
 pub fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, String> {
+    rasterize_svg(bytes, None)
+}
+
+fn rasterize_svg(bytes: &[u8], target: Option<f32>) -> Result<DecodedImage, String> {
     let opt = resvg::usvg::Options::default();
     let resolvers = resvg::usvg::Resolvers::default();
     let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resolvers)
         .map_err(|e| format!("svg parse failed: {e}"))?;
-    let size = tree.size().to_int_size();
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
+    let size = tree.size();
+    let scale = target.map_or(1.0, |target| target / size.width().max(size.height()));
+    let width = (size.width() * scale).round().max(1.0) as u32;
+    let height = (size.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "invalid svg dimensions".to_string())?;
     resvg::render(
         &tree,
-        resvg::tiny_skia::Transform::default(),
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     let pixels = pixmap
         .pixels()
         .iter()
+        .map(|p| p.demultiply())
         .map(|p| Color {
             r: p.red(),
             g: p.green(),
@@ -61,8 +77,8 @@ pub fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, String> {
         })
         .collect();
     Ok(DecodedImage {
-        width: size.width() as usize,
-        height: size.height() as usize,
+        width: width as usize,
+        height: height as usize,
         pixels,
     })
 }

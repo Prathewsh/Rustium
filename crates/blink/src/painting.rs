@@ -8,6 +8,7 @@ use crate::layout::{BoxType, LayoutBox, Rect};
 pub enum DisplayCommand {
     SolidColor(Color, Rect),
     DrawText(String, Color, Rect),
+    DrawSizedText(String, Color, Rect, f32),
     DrawImage(DecodedImage, Rect),
 }
 
@@ -17,10 +18,17 @@ pub struct Canvas {
     pub pixels: Vec<Color>,
     pub width: usize,
     pub height: usize,
+    scale: f32,
 }
 
 impl Canvas {
     pub fn new(width: usize, height: usize) -> Self {
+        Self::with_scale(width, height, 1.0)
+    }
+
+    pub fn with_scale(width: usize, height: usize, scale: f32) -> Self {
+        let width = (width as f32 * scale).round() as usize;
+        let height = (height as f32 * scale).round() as usize;
         let white = Color {
             r: 255,
             g: 255,
@@ -31,12 +39,27 @@ impl Canvas {
             pixels: vec![white; width * height],
             width,
             height,
+            scale,
+        }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn device_rect(&self, rect: Rect) -> Rect {
+        Rect {
+            x: rect.x * self.scale,
+            y: rect.y * self.scale,
+            width: rect.width * self.scale,
+            height: rect.height * self.scale,
         }
     }
 
     pub fn paint_item(&mut self, item: &DisplayCommand) {
         match item {
             DisplayCommand::SolidColor(color, rect) => {
+                let rect = self.device_rect(*rect);
                 let x0 = (rect.x.max(0.0) as usize).min(self.width);
                 let y0 = (rect.y.max(0.0) as usize).min(self.height);
                 let x1 = ((rect.x + rect.width).max(0.0) as usize).min(self.width);
@@ -48,18 +71,24 @@ impl Canvas {
                     }
                 }
             }
-            DisplayCommand::DrawText(text, color, rect) => {
+            DisplayCommand::DrawText(text, color, rect)
+            | DisplayCommand::DrawSizedText(text, color, rect, _) => {
+                let px_size = match item {
+                    DisplayCommand::DrawSizedText(_, _, _, size) => *size,
+                    _ => 14.0,
+                };
+                let px_size = px_size * self.scale;
+                let rect = self.device_rect(*rect);
+                if px_size <= 0.0 {
+                    return;
+                }
                 if let Some(font) = font::system_font() {
-                    let px_size = 14.0_f32;
                     let mut cursor_x = rect.x.max(0.0);
                     let baseline_y = rect.y.max(0.0) + px_size;
                     for ch in text.chars() {
-                        if !ch.is_ascii() && font.lookup_glyph_index(ch) == 0 {
-                            continue;
-                        }
                         let (metrics, bitmap) = font.rasterize(ch, px_size);
-                        let gx = (cursor_x + metrics.xmin as f32) as isize;
-                        let gy = (baseline_y - metrics.height as f32 - metrics.ymin as f32) as isize;
+                        let gx = cursor_x.round() as isize + metrics.xmin as isize;
+                        let gy = baseline_y.round() as isize - metrics.height as isize - metrics.ymin as isize;
                         for row in 0..metrics.height {
                             let y = gy + row as isize;
                             if y < 0 || y as usize >= self.height {
@@ -70,21 +99,10 @@ impl Canvas {
                                 if x < 0 || x as usize >= self.width {
                                     continue;
                                 }
-                                let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
-                                if alpha > 0.0 {
+                                let coverage = bitmap[row * metrics.width + col];
+                                if coverage != 0 {
                                     let idx = y as usize * self.width + x as usize;
-                                    let dst = self.pixels[idx];
-                                    let blend = |fg: u8, bg: u8| -> u8 {
-                                        ((fg as f32 * alpha) + (bg as f32 * (1.0 - alpha)))
-                                            .round()
-                                            .clamp(0.0, 255.0) as u8
-                                    };
-                                    self.pixels[idx] = Color {
-                                        r: blend(color.r, dst.r),
-                                        g: blend(color.g, dst.g),
-                                        b: blend(color.b, dst.b),
-                                        a: 255,
-                                    };
+                                    self.pixels[idx] = blend_pixel(*color, self.pixels[idx], coverage);
                                 }
                             }
                         }
@@ -94,66 +112,74 @@ impl Canvas {
                         }
                     }
                 } else {
-                    let mut cursor_x = rect.x.max(0.0) as usize;
-                    let base_y = rect.y.max(0.0) as usize;
+                    let mut cursor_x = rect.x.max(0.0);
+                    let base_y = rect.y.max(0.0);
+                    let unit = px_size / 14.0;
+                    let glyph_width = (GLYPH_WIDTH as f32 * unit).round() as usize;
+                    let glyph_height = (GLYPH_HEIGHT as f32 * unit).round() as usize;
                     for ch in text.chars() {
                         let rows = font::glyph(ch);
-                        for (dy, bits) in rows.iter().enumerate() {
-                            let y = base_y + dy;
-                            if y >= self.height {
-                                break;
-                            }
-                            for dx in 0..GLYPH_WIDTH {
-                                if (bits >> (GLYPH_WIDTH - 1 - dx)) & 1 == 1 {
-                                    let x = cursor_x + dx;
-                                    if x < self.width {
-                                        self.pixels[y * self.width + x] = *color;
-                                    }
+                        let start_x = cursor_x.round() as usize;
+                        let start_y = base_y.round() as usize;
+                        for dy in 0..glyph_height.min(self.height.saturating_sub(start_y)) {
+                            let bits = rows[dy * GLYPH_HEIGHT / glyph_height];
+                            for dx in 0..glyph_width.min(self.width.saturating_sub(start_x)) {
+                                let column = dx * GLYPH_WIDTH / glyph_width;
+                                if (bits >> (GLYPH_WIDTH - 1 - column)) & 1 == 1 {
+                                    self.pixels[(start_y + dy) * self.width + start_x + dx] = *color;
                                 }
                             }
                         }
-                        cursor_x += GLYPH_WIDTH + 1;
-                        if cursor_x >= self.width {
+                        cursor_x += (GLYPH_WIDTH + 1) as f32 * unit;
+                        if cursor_x >= self.width as f32 {
                             break;
                         }
                     }
-                    let _ = GLYPH_HEIGHT;
                 }
             }
             DisplayCommand::DrawImage(img, rect) => {
+                let rect = self.device_rect(*rect);
                 let base_x = rect.x.max(0.0) as isize;
                 let base_y = rect.y.max(0.0) as isize;
-                for row in 0..img.height {
+                let width = (img.width as f32 * self.scale).round() as usize;
+                let height = (img.height as f32 * self.scale).round() as usize;
+                for row in 0..height {
                     let y = base_y + row as isize;
                     if y < 0 || y as usize >= self.height {
                         continue;
                     }
-                    for col in 0..img.width {
+                    for col in 0..width {
                         let x = base_x + col as isize;
                         if x < 0 || x as usize >= self.width {
                             continue;
                         }
-                        let src = img.pixels[row * img.width + col];
-                        let alpha = src.a as f32 / 255.0;
-                        if alpha > 0.0 {
+                        let src = img.pixels[(row * img.height / height) * img.width + col * img.width / width];
+                        if src.a != 0 {
                             let idx = y as usize * self.width + x as usize;
-                            let dst = self.pixels[idx];
-                            let blend = |fg: u8, bg: u8| -> u8 {
-                                ((fg as f32 * alpha) + (bg as f32 * (1.0 - alpha)))
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8
-                            };
-                            self.pixels[idx] = Color {
-                                r: blend(src.r, dst.r),
-                                g: blend(src.g, dst.g),
-                                b: blend(src.b, dst.b),
-                                a: 255,
-                            };
+                            self.pixels[idx] = blend_pixel(src, self.pixels[idx], 255);
                         }
                     }
                 }
             }
         }
+    }
+}
+
+fn blend_pixel(source: Color, destination: Color, coverage: u8) -> Color {
+    let source_alpha = source.a as f32 * coverage as f32 / (255.0 * 255.0);
+    let destination_alpha = destination.a as f32 / 255.0 * (1.0 - source_alpha);
+    let alpha = source_alpha + destination_alpha;
+    if alpha == 0.0 {
+        return destination;
+    }
+    let channel = |source: u8, destination: u8| {
+        ((source as f32 * source_alpha + destination as f32 * destination_alpha) / alpha).round() as u8
+    };
+    Color {
+        r: channel(source.r, destination.r),
+        g: channel(source.g, destination.g),
+        b: channel(source.b, destination.b),
+        a: (alpha * 255.0).round() as u8,
     }
 }
 
@@ -253,10 +279,11 @@ fn render_text(list: &mut DisplayList, layout_box: &LayoutBox<'_>, in_link: bool
         if let NodeData::Text(ref text) = style.node.data {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                list.push(DisplayCommand::DrawText(
+                list.push(DisplayCommand::DrawSizedText(
                     trimmed.to_string(),
                     color,
                     layout_box.dimensions.content,
+                    style.font_size(),
                 ));
             }
         }
@@ -264,7 +291,7 @@ fn render_text(list: &mut DisplayList, layout_box: &LayoutBox<'_>, in_link: bool
 }
 
 fn render_background(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
-    if let Some(color) = get_color(layout_box, "background") {
+    if let Some(color) = get_color(layout_box, "background-color") {
         list.push(DisplayCommand::SolidColor(
             color,
             layout_box.dimensions.border_box(),

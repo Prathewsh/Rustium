@@ -4,4 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-rustium-base = { path = "../base" }
+url = "2.5"

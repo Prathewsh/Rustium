@@ -1,32 +1,42 @@
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rustium_base::command_line::CommandLine;
 use rustium_base::logging::{log, Level};
 use rustium_base::Id;
 use rustium_blink::css::Color;
+use rustium_blink::dom::Node;
 use rustium_blink::image::{self, DecodedImage};
 use rustium_blink::layout::{collect_links, layout_tree, Dimensions, Rect};
 use rustium_blink::painting::{build_display_list_with_fetcher, Canvas, DisplayCommand};
 use rustium_blink::{css, html, style};
 use rustium_cc::{Compositor, Layer, LayerTree};
-use rustium_content::browser::RenderProcessHost;
-use rustium_content::common::RendererToBrowser;
-use rustium_net::{fetch_http, fetch_https, HttpRequest};
+use rustium_content::browser::run_document_in_subprocess;
+use rustium_content::extensions::Extension;
+use rustium_content::renderer::collect_page_scripts;
+use rustium_net::{fetch_web, fetch_web_with_url};
 use rustium_url::Gurl;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 fn main() -> ExitCode {
     let cli = CommandLine::from_env();
     if cli.switch_value("type") == Some("renderer") {
-        rustium_content::renderer::run_renderer_stdio();
+        if cli.has_switch("document-ipc") {
+            if let Err(error) = rustium_content::renderer::run_document_stdio() {
+                log(Level::Error, "renderer", &error);
+                return ExitCode::FAILURE;
+            }
+        } else {
+            rustium_content::renderer::run_renderer_stdio();
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -50,6 +60,14 @@ fn main() -> ExitCode {
         None => "html, body, div, p, h1, h2, h3 { display: block; }".to_string(),
     };
 
+    let extension = match cli.switch_value("extension").map(|path| Extension::load(Path::new(path))).transpose() {
+        Ok(extension) => extension,
+        Err(error) => {
+            log(Level::Error, "extension", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+
     let Some(target) = cli.args().first() else {
         let canvas = render_new_tab(width, height);
         if let Some(out_path) = cli.switch_value("out") {
@@ -67,14 +85,14 @@ fn main() -> ExitCode {
             log(Level::Info, "browser", &format!("wrote {out_path}"));
             return ExitCode::SUCCESS;
         }
-        if let Err(e) = run_gui("about:newtab".to_string(), canvas, Vec::new(), css_source) {
+        if let Err(e) = run_gui("about:newtab".to_string(), canvas, Vec::new(), None, css_source, extension) {
             log(Level::Error, "browser", &format!("gui error: {e}"));
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
     };
 
-    let html_source = match load_source(target) {
+    let page = match load_source(target) {
         Ok(src) => src,
         Err(err) => {
             log(Level::Error, "browser", &err);
@@ -82,38 +100,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let host = RenderProcessHost::spawn();
-    match host.load_html(&html_source, &css_source, width, height) {
-        Ok(RendererToBrowser::FrameCommitted {
-            root_width,
-            root_height,
-            script_results,
-        }) => {
-            log(
-                Level::Info,
-                "browser",
-                &format!(
-                    "frame committed: {root_width}x{root_height}, scripts={script_results:?}"
-                ),
-            );
-        }
-        Ok(RendererToBrowser::Error(err)) => {
-            log(Level::Error, "browser", &format!("renderer error: {err}"));
-            host.shutdown();
-            return ExitCode::FAILURE;
-        }
-        Err(err) => {
-            log(Level::Error, "browser", &format!("ipc error: {err}"));
-            host.shutdown();
-            return ExitCode::FAILURE;
-        }
-    }
-    host.shutdown();
-
-    let (canvas, links) = render_page(target, &html_source, &css_source, width, height);
+    let (mut frame, links) = render_page(&page.url, &page.html, &css_source, width, height, extension.as_ref());
 
     if let Some(out_path) = cli.switch_value("out") {
-        if let Err(e) = write_ppm(out_path, &canvas) {
+        if let Err(e) = write_ppm(out_path, frame.rasterize(1.0)) {
             log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
             return ExitCode::FAILURE;
         }
@@ -121,7 +111,8 @@ fn main() -> ExitCode {
     }
 
     if cli.has_switch("gui") {
-        if let Err(e) = run_gui(target.clone(), canvas, links, css_source) {
+        let favicon = fetch_favicon(&page.url, &page.html);
+        if let Err(e) = run_gui(page.url, frame, links, favicon, css_source, extension) {
             log(Level::Error, "browser", &format!("gui error: {e}"));
             return ExitCode::FAILURE;
         }
@@ -132,7 +123,10 @@ fn main() -> ExitCode {
 
 fn normalize_url(input: &str) -> String {
     let trimmed = input.trim();
-    if trimmed.starts_with("http://")
+    let parsed = Gurl::parse(trimmed);
+    if matches!(parsed.scheme(), "http" | "https") {
+        parsed.to_string()
+    } else if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("rustium://")
         || trimmed.starts_with("about:")
@@ -146,25 +140,43 @@ fn normalize_url(input: &str) -> String {
     }
 }
 
-fn load_source(target: &str) -> Result<String, String> {
-    if target.starts_with("https://") {
-        let res = fetch_https(target).map_err(|e| format!("https error: {e:?}"))?;
-        Ok(res.body_text())
-    } else if target.starts_with("http://") {
-        let url = Gurl::parse(target);
-        let req = HttpRequest::get(url);
-        let res = fetch_http(&req).map_err(|e| format!("network error: {e:?}"))?;
-        Ok(res.body_text())
-    } else {
-        fs::read_to_string(target).map_err(|e| format!("failed to read {target}: {e}"))
-    }
+struct PageSource {
+    url: String,
+    html: String,
 }
 
-const TAB_BAR_HEIGHT: f32 = 34.0;
-const TOOLBAR_HEIGHT: f32 = 38.0;
-const BOOKMARKS_HEIGHT: f32 = 28.0;
+fn load_source(target: &str) -> Result<PageSource, String> {
+    let url = Gurl::parse(target);
+    if matches!(url.scheme(), "http" | "https") {
+        let (url, response) = fetch_web_with_url(url.spec())
+            .map_err(|error| format!("network error: {error:?}"))?;
+        return Ok(PageSource { url, html: response.body_text() });
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Err(format!("invalid URL: {target}"));
+    }
+    let html = fs::read_to_string(target).map_err(|error| format!("failed to read {target}: {error}"))?;
+    Ok(PageSource { url: target.to_owned(), html })
+}
+
+const TAB_BAR_HEIGHT: f32 = 41.0;
+const TAB_TOP: f32 = 6.0;
+const TAB_CENTER_Y: f32 = (TAB_BAR_HEIGHT + TAB_TOP) / 2.0;
+const TAB_BUTTON_SIZE: f32 = 28.0;
+const TAB_FAVICON_SIZE: usize = 16;
+const TAB_FAVICON_INSET: f32 = 12.0;
+const TAB_GAP: f32 = 4.0;
+const TOOLBAR_HEIGHT: f32 = 44.0;
+const TOOLBAR_BUTTON_SIZE: f32 = 34.0;
+const TOOLBAR_BUTTON_X: [f32; 3] = [8.0, 46.0, 84.0];
+const OMNIBOX_HEIGHT: f32 = 34.0;
+const OMNIBOX_X: f32 = 122.0;
+const OMNIBOX_TEXT_X: f32 = OMNIBOX_X + 30.0;
+const OMNIBOX_RIGHT_INSET: f32 = 86.0;
+const BOOKMARKS_HEIGHT: f32 = 34.0;
 const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_HEIGHT;
-const TAB_WIDTH: f32 = 176.0;
+const TAB_MAX_WIDTH: f32 = 232.0;
+const TAB_MIN_WIDTH: f32 = 72.0;
 const TAB_START_X: f32 = 42.0;
 
 const HISTORY_FILE: &str = ".rustium_history";
@@ -225,72 +237,127 @@ fn save_bookmarks(bookmarks: &[(String, String)]) {
     }
 }
 
+fn load_page_resource(document: &str, base: &Gurl, reference: &str) -> Option<Vec<u8>> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return None;
+    }
+    let resolved = if base.is_valid() {
+        base.resolve(reference)
+    } else {
+        Gurl::parse(reference)
+    };
+    match resolved.scheme() {
+        "http" | "https" => {
+            let response = fetch_web(resolved.spec()).ok()?;
+            (200..300).contains(&response.status_code).then_some(response.body)
+        }
+        "" if !base.is_valid() => {
+            let path = reference.split(['?', '#']).next()?;
+            let directory = Path::new(document).parent()?;
+            fs::read(directory.join(path)).ok()
+        }
+        _ => None,
+    }
+}
+
+fn collect_page_styles(
+    node: &Node,
+    stylesheet: &mut css::Stylesheet,
+    load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+) {
+    if let Some(element) = node.as_element() {
+        let media = element.attr("media").unwrap_or("").trim();
+        let applies = media.is_empty() || media.split(',').any(|query| {
+            matches!(query.trim().to_ascii_lowercase().as_str(), "all" | "screen")
+        });
+        if applies && element.tag_name == "style" {
+            stylesheet.rules.extend(css::parse(&node.text_content()).rules);
+        }
+        if applies
+            && element.tag_name == "link"
+            && element.attr("disabled").is_none()
+            && element.attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                    && !rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate"))
+            })
+        {
+            if let Some(bytes) = element.attr("href").and_then(&mut *load) {
+                stylesheet.rules.extend(css::parse(&String::from_utf8_lossy(&bytes)).rules);
+            }
+        }
+    }
+    for child in &node.children {
+        collect_page_styles(child, stylesheet, load);
+    }
+}
+
 fn render_page(
     base_url: &str,
     html_source: &str,
     user_css: &str,
     width: f32,
     height: f32,
-) -> (Canvas, Vec<(Rect, String)>) {
-    let dom = html::parse(html_source);
+    extension: Option<&Extension>,
+) -> (PageFrame, Vec<(Rect, String)>) {
+    let mut dom = html::parse(html_source);
 
-    let mut combined_css = String::from(
-        "html, body, div, p, h1, h2, h3, h4, ul, ol, li, form, header, footer, main, section, nav, article, table, tr, center { display: block; }\n",
+    let document = Gurl::parse(base_url);
+    let base_gurl = dom.find_by_tag("base").into_iter()
+        .find_map(|node| node.as_element()?.attr("href"))
+        .map(|href| document.resolve(href))
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or_else(|| document.clone());
+    let mut load_resource = |reference: &str| load_page_resource(base_url, &base_gurl, reference);
+
+    let matching: Vec<_> = extension
+        .into_iter()
+        .flat_map(|extension| extension.content_for(&document))
+        .collect();
+    let mut stylesheet = css::parse(
+        "html, body, div, p, h1, h2, h3, h4, ul, ol, li, form, header, footer, main, section, nav, article, center { display: block; }\n\
+         h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.17em; }\n",
     );
-    combined_css.push_str(user_css);
-    for style_node in dom.find_by_tag("style") {
-        combined_css.push('\n');
-        combined_css.push_str(&style_node.text_content());
+    stylesheet.rules.extend(css::parse(user_css).rules);
+    for (styles, _) in &matching {
+        for source in *styles {
+            stylesheet.rules.extend(css::parse(source).rules);
+        }
     }
-
-    let stylesheet = css::parse(&combined_css);
-    let styled = style::style_tree(&dom, &stylesheet);
-
-    let base_gurl = Gurl::parse(base_url);
-    let mut page_display_list = Vec::new();
-    let mut links = Vec::new();
-    if let Some(root_styled) = styled
-        .children
+    collect_page_styles(&dom, &mut stylesheet, &mut load_resource);
+    let extension_scripts: Vec<_> = matching
         .iter()
-        .find(|n| matches!(n.display(), style::Display::Block))
-    {
-        let mut viewport = Dimensions::default();
-        viewport.content.width = width;
-        viewport.content.height = (height - CHROME_HEIGHT).max(0.0);
-        let layout_root = layout_tree(root_styled, viewport);
-        links = collect_links(&layout_root)
-            .into_iter()
-            .map(|(rect, href)| {
-                let resolved = if href.starts_with("http://") || href.starts_with("https://") {
-                    href
-                } else if base_gurl.is_valid() {
-                    base_gurl.resolve(&href).spec().to_string()
-                } else {
-                    href
-                };
-                (rect, resolved)
-            })
-            .collect();
-
-        page_display_list = build_display_list_with_fetcher(&layout_root, |src| {
-            let resolved = if src.starts_with("http://") || src.starts_with("https://") {
-                src.to_string()
-            } else if base_gurl.is_valid() {
-                base_gurl.resolve(src).spec().to_string()
-            } else {
-                src.to_string()
-            };
-            if resolved.starts_with("https://") {
-                fetch_https(&resolved).ok().map(|r| r.body)
-            } else if resolved.starts_with("http://") {
-                fetch_http(&HttpRequest::get(Gurl::parse(&resolved)))
-                    .ok()
-                    .map(|r| r.body)
-            } else {
-                fs::read(&resolved).ok()
+        .flat_map(|(_, scripts)| scripts.iter().map(String::as_str))
+        .collect();
+    let page_scripts = collect_page_scripts(&dom, &mut load_resource);
+    if !extension_scripts.is_empty() || !page_scripts.is_empty() {
+        match run_document_in_subprocess(&mut dom, &page_scripts, &extension_scripts) {
+            Ok(errors) => {
+                if let Some(first) = errors.first() {
+                    let first_line = first.lines().next().unwrap_or(first);
+                    log(Level::Warn, "renderer", &format!("{} script error(s) on {}. First error: {first_line}", errors.len(), document.spec()));
+                }
             }
-        });
+            Err(error) => log(Level::Warn, "renderer", &error),
+        }
     }
+    let styled = style::style_tree(&dom, &stylesheet);
+    let mut viewport = Dimensions::default();
+    viewport.content.width = width;
+    viewport.content.height = (height - CHROME_HEIGHT).max(0.0);
+    let layout_root = layout_tree(&styled, viewport);
+    let links = collect_links(&layout_root)
+        .into_iter()
+        .filter_map(|(rect, href)| {
+            if !base_gurl.is_valid() {
+                return Some((rect, href));
+            }
+            let resolved = base_gurl.resolve(&href);
+            resolved.is_valid().then(|| (rect, resolved.to_string()))
+        })
+        .collect();
+
+    let page_display_list = build_display_list_with_fetcher(&layout_root, load_resource);
 
     let mut page_layer = Layer::new(Id(2), page_display_list);
     page_layer.offset_y = CHROME_HEIGHT;
@@ -299,7 +366,7 @@ fn render_page(
     root.children.push(page_layer);
 
     (
-        Compositor::composite(&LayerTree { root }, width as usize, height as usize),
+        PageFrame::Document { tree: LayerTree { root }, width: width as usize, height: height as usize, raster: None },
         links,
     )
 }
@@ -393,10 +460,12 @@ fn render_internal_page(
     height: f32,
     theme: Theme,
     history: &[String],
+    scale: f32,
+    extension: Option<&Extension>,
 ) -> Canvas {
     let w = width as usize;
     let h = height as usize;
-    let mut canvas = Canvas::new(w, h);
+    let mut canvas = Canvas::with_scale(w, h, scale);
     let bg = theme.tab_strip_bg();
     let card_bg = theme.toolbar_bg();
     let border = theme.hover_bg();
@@ -439,17 +508,10 @@ fn render_internal_page(
         Rect { x: 24.0, y: CHROME_HEIGHT + 22.0, width: 150.0, height: 20.0 },
     ));
 
-    let sidebar_items = [
-        ("Appearance", url == "rustium://settings"),
-        ("History", url == "rustium://history"),
-        ("Downloads", url == "rustium://downloads"),
-        ("Bookmarks", url == "rustium://bookmarks"),
-        ("Extensions", url == "rustium://extensions"),
-        ("About Rustium", url == "rustium://about"),
-    ];
-    for (i, (label, active)) in sidebar_items.iter().enumerate() {
-        let sy = CHROME_HEIGHT + 58.0 + i as f32 * 34.0;
-        if *active {
+    for (i, (label, target)) in SETTINGS_SIDEBAR.iter().enumerate() {
+        let active = *target == url || (*target == CHROME_WEB_STORE && url == "rustium://extensions");
+        let sy = CHROME_HEIGHT + SETTINGS_SIDEBAR_TOP + i as f32 * SETTINGS_SIDEBAR_ROW;
+        if active {
             fill_rounded_rect(
                 &mut canvas,
                 Rect { x: 12.0, y: sy, width: sidebar_w - 24.0, height: 28.0 },
@@ -459,11 +521,11 @@ fn render_internal_page(
         }
         canvas.paint_item(&DisplayCommand::DrawText(
             (*label).to_string(),
-            if *active { accent } else { fg },
+            if active { accent } else { fg },
             Rect { x: 26.0, y: sy + 7.0, width: 140.0, height: 16.0 },
         ));
         if *label == "Extensions" {
-            let ext_hex = if *active { "#8ab4f8" } else { "#9aa0a6" };
+            let ext_hex = if active { "#8ab4f8" } else { "#9aa0a6" };
             let ext_svg = format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="{ext_hex}"><path d="M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>"##
             );
@@ -574,7 +636,19 @@ fn render_internal_page(
             fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
             fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
             canvas.paint_item(&DisplayCommand::DrawText(
-                "No extensions installed".to_string(),
+                extension.map_or_else(
+                    || "Start Rustium with --extension=<path>".to_string(),
+                    |ext| {
+                        let source = if ext.web_store_verified {
+                            "Web Store signature verified"
+                        } else if ext.id.is_some() {
+                            "Developer signature verified"
+                        } else {
+                            "Unpacked"
+                        };
+                        format!("{} {} · {source}", ext.name, ext.version)
+                    },
+                ),
                 muted,
                 Rect { x: card_x + 16.0, y: card_y + 22.0, width: card_w - 32.0, height: 16.0 },
             ));
@@ -648,20 +722,36 @@ fn render_internal_page(
     canvas
 }
 
+const RUSTIUM_LOGO_PNG: &[u8] = include_bytes!("../../../docs/logo.png");
+
+#[cfg(target_os = "macos")]
+fn set_macos_application_icon() {
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    if let Some(main_thread) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(RUSTIUM_LOGO_PNG);
+        if let Some(image) = NSImage::initWithData(main_thread.alloc(), &data) {
+            // The event loop owns the AppKit main thread and NSApplication retains the image.
+            unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image)) };
+        }
+    }
+}
+
 fn rustium_logo() -> Option<&'static DecodedImage> {
     static LOGO: std::sync::OnceLock<Option<DecodedImage>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| image::decode(include_bytes!("../../../docs/logo.png")).ok())
+    LOGO.get_or_init(|| image::decode(RUSTIUM_LOGO_PNG).ok())
         .as_ref()
 }
 
 fn render_new_tab(width: f32, height: f32) -> Canvas {
-    render_new_tab_themed(width, height, Theme::Dark)
+    render_new_tab_themed(width, height, Theme::Dark, 1.0)
 }
 
-fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
+fn render_new_tab_themed(width: f32, height: f32, theme: Theme, scale: f32) -> Canvas {
     let w = width as usize;
     let h = height as usize;
-    let mut canvas = Canvas::new(w, h);
+    let mut canvas = Canvas::with_scale(w, h, scale);
     let bg = theme.tab_strip_bg();
     let fg = match theme {
         Theme::Dark => Color { r: 95, g: 99, b: 104, a: 255 },
@@ -688,69 +778,32 @@ fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
         blit_image_scaled(&mut canvas, logo, logo_x, logo_y, logo_size);
     }
 
-    if let Some(font) = rustium_blink::font::system_font() {
-        let px_size = 64.0_f32;
-        let text_w: f32 = label
-            .chars()
-            .map(|ch| font.metrics(ch, px_size).advance_width)
-            .sum();
-        let mut cursor_x = (width - text_w) * 0.5;
-        let baseline_y = CHROME_HEIGHT + page_h * 0.5 + 36.0;
-        for ch in label.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, px_size);
-            let gx = (cursor_x + metrics.xmin as f32) as isize;
-            let gy = (baseline_y - metrics.height as f32 - metrics.ymin as f32) as isize;
-            for row in 0..metrics.height {
-                let y = gy + row as isize;
-                if y < CHROME_HEIGHT as isize || y as usize >= h {
-                    continue;
-                }
-                for col in 0..metrics.width {
-                    let x = gx + col as isize;
-                    if x < 0 || x as usize >= w {
-                        continue;
-                    }
-                    let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
-                    if alpha > 0.0 {
-                        let idx = y as usize * w + x as usize;
-                        let dst = canvas.pixels[idx];
-                        let blend = |f: u8, b: u8| -> u8 {
-                            ((f as f32 * alpha) + (b as f32 * (1.0 - alpha)))
-                                .round()
-                                .clamp(0.0, 255.0) as u8
-                        };
-                        canvas.pixels[idx] = Color {
-                            r: blend(fg.r, dst.r),
-                            g: blend(fg.g, dst.g),
-                            b: blend(fg.b, dst.b),
-                            a: 255,
-                        };
-                    }
-                }
-            }
-            cursor_x += metrics.advance_width;
+    let (text_width, font_size) = match rustium_blink::font::system_font() {
+        Some(font) => {
+            let size = 64.0;
+            let width = label.chars().map(|ch| font.metrics(ch, size).advance_width).sum();
+            (width, size)
         }
-    } else {
-        canvas.paint_item(&DisplayCommand::DrawText(
-            label.to_string(),
-            fg,
-            Rect {
-                x: (width - 42.0) * 0.5,
-                y: CHROME_HEIGHT + page_h * 0.5,
-                width: 80.0,
-                height: 20.0,
-            },
-        ));
-    }
+        None => (42.0, 14.0),
+    };
+    canvas.paint_item(&DisplayCommand::DrawSizedText(
+        label.to_owned(),
+        fg,
+        Rect {
+            x: (width - text_width) * 0.5,
+            y: CHROME_HEIGHT + page_h * 0.5 + 36.0 - font_size,
+            width: text_width,
+            height: font_size,
+        },
+        font_size,
+    ));
 
     canvas
 }
 
-fn render_canvas(title: &str, html_source: &str, css_source: &str, width: f32, height: f32) -> Canvas {
-    render_page(title, html_source, css_source, width, height).0
-}
-
 fn fill_rounded_rect_alpha(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color) {
+    let rect = canvas.device_rect(rect);
+    let radius = radius * canvas.scale();
     let x0 = (rect.x.floor().max(0.0) as usize).min(canvas.width);
     let y0 = (rect.y.floor().max(0.0) as usize).min(canvas.height);
     let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(canvas.width);
@@ -795,15 +848,15 @@ fn fill_rounded_rect_alpha(canvas: &mut Canvas, rect: Rect, radius: f32, color: 
     }
 }
 
-fn new_transparent_canvas(width: usize, height: usize) -> Canvas {
-    Canvas {
-        pixels: vec![Color { r: 0, g: 0, b: 0, a: 0 }; width * height],
-        width,
-        height,
-    }
+fn new_transparent_canvas(width: usize, height: usize, scale: f32) -> Canvas {
+    let mut canvas = Canvas::with_scale(width, height, scale);
+    canvas.pixels.fill(Color { r: 0, g: 0, b: 0, a: 0 });
+    canvas
 }
 
 fn fill_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color) {
+    let rect = canvas.device_rect(rect);
+    let radius = radius * canvas.scale();
     let x0 = (rect.x.floor().max(0.0) as usize).min(canvas.width);
     let y0 = (rect.y.floor().max(0.0) as usize).min(canvas.height);
     let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(canvas.width);
@@ -840,6 +893,8 @@ fn fill_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color)
 }
 
 fn fill_top_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Color) {
+    let rect = canvas.device_rect(rect);
+    let radius = radius * canvas.scale();
     let x0 = (rect.x.floor().max(0.0) as usize).min(canvas.width);
     let y0 = (rect.y.floor().max(0.0) as usize).min(canvas.height);
     let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(canvas.width);
@@ -882,64 +937,118 @@ fn fill_top_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Co
     }
 }
 
-fn fetch_favicon(base_url: &str, html_source: &str) -> Option<DecodedImage> {
-    let base = Gurl::parse(base_url);
-    if !base.is_valid() || !(base.scheme() == "http" || base.scheme() == "https") {
-        return None;
-    }
+fn favicon_candidates(document: &Gurl, html_source: &str, target: usize) -> Vec<Gurl> {
     let dom = html::parse(html_source);
-    let mut candidate = None;
-    for link in dom.find_by_tag("link") {
-        if let Some(el) = link.as_element() {
-            let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-            if rel.contains("icon") {
-                if let Some(href) = el.attr("href") {
-                    candidate = Some(if href.starts_with("http://") || href.starts_with("https://") {
-                        href.to_string()
-                    } else {
-                        base.resolve(href).spec().to_string()
-                    });
-                    break;
-                }
-            }
+    let base = dom.find_by_tag("base").into_iter()
+        .find_map(|node| node.as_element()?.attr("href"))
+        .map(|href| document.resolve(href))
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or_else(|| document.clone());
+    let mut candidates = Vec::new();
+    for link in dom.find_by_tag("link").into_iter().filter_map(Node::as_element) {
+        let is_icon = link.attr("rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("icon"))
+        });
+        let Some(href) = link.attr("href").filter(|href| !href.trim().is_empty() && is_icon) else {
+            continue;
+        };
+        let url = base.resolve(href);
+        if !matches!(url.scheme(), "http" | "https" | "data") {
+            continue;
+        }
+        let sizes = link.attr("sizes").unwrap_or("");
+        let score = if sizes.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("any"))
+            || link.attr("type") == Some("image/svg+xml")
+        {
+            (0, 0)
+        } else {
+            sizes.split_ascii_whitespace().filter_map(|size| {
+                let (width, height) = size.split_once(['x', 'X'])?;
+                let width: usize = width.parse().ok()?;
+                let height: usize = height.parse().ok()?;
+                let size = width.min(height);
+                Some((if size >= target { 1 } else { 3 }, size.abs_diff(target)))
+            }).min().unwrap_or((2, 0))
+        };
+        candidates.push((score, url));
+    }
+    // Chromium prefers the later declaration when equally suitable icons are available.
+    candidates.reverse();
+    candidates.sort_by_key(|(score, _)| *score);
+    let mut urls: Vec<Gurl> = Vec::new();
+    for url in candidates.into_iter().map(|(_, url)| url).chain([document.resolve("/favicon.ico")]) {
+        if !urls.contains(&url) {
+            urls.push(url);
         }
     }
-    let url = candidate.unwrap_or_else(|| base.resolve("/favicon.ico").spec().to_string());
-    let bytes = if url.starts_with("https://") {
-        fetch_https(&url).ok().map(|r| r.body)?
-    } else {
-        fetch_http(&HttpRequest::get(Gurl::parse(&url))).ok().map(|r| r.body)?
-    };
-    image::decode(&bytes).ok()
+    urls
+}
+
+fn fetch_favicon(base_url: &str, html_source: &str) -> Option<DecodedImage> {
+    let document = Gurl::parse(base_url);
+    if !matches!(document.scheme(), "http" | "https") {
+        return None;
+    }
+    let size = TAB_FAVICON_SIZE * 2;
+    favicon_candidates(&document, html_source, size)
+        .into_iter()
+        .find_map(|url| {
+            if url.scheme() == "data" {
+                return decode_inline_favicon(url.spec(), size);
+            }
+            let response = fetch_web(url.spec()).ok()?;
+            if !(200..300).contains(&response.status_code) {
+                return None;
+            }
+            image::decode_favicon(&response.body, size).ok()
+        })
+}
+
+fn decode_inline_favicon(spec: &str, size: usize) -> Option<DecodedImage> {
+    if spec.len() > 256 * 1024 {
+        return None;
+    }
+    let data = data_url::DataUrl::process(spec).ok()?;
+    if data.mime_type().type_ != "image" {
+        return None;
+    }
+    let (bytes, _) = data.decode_to_vec().ok()?;
+    image::decode_favicon(&bytes, size).ok()
 }
 
 fn blit_image_scaled(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, target: usize) {
+    let x = x * canvas.scale();
+    let y = y * canvas.scale();
+    let target = (target as f32 * canvas.scale()).round() as usize;
     if img.width == 0 || img.height == 0 || target == 0 {
         return;
     }
-    let bx = x as usize;
-    let by = y as usize;
-    let sx_scale = (img.width as f32 - 1.0).max(0.0) / (target as f32 - 1.0).max(1.0);
-    let sy_scale = (img.height as f32 - 1.0).max(0.0) / (target as f32 - 1.0).max(1.0);
+    let factor = target as f32 / img.width.max(img.height) as f32;
+    let width = (img.width as f32 * factor).round().max(1.0) as usize;
+    let height = (img.height as f32 * factor).round().max(1.0) as usize;
+    let bx = (x + (target - width) as f32 / 2.0).round() as usize;
+    let by = (y + (target - height) as f32 / 2.0).round() as usize;
+    let sx_scale = img.width as f32 / width as f32;
+    let sy_scale = img.height as f32 / height as f32;
     let sample = |ix: usize, iy: usize| -> Color {
         img.pixels[iy.min(img.height - 1) * img.width + ix.min(img.width - 1)]
     };
 
-    for dy in 0..target {
+    for dy in 0..height {
         let py = by + dy;
         if py >= canvas.height {
             break;
         }
-        let fy = dy as f32 * sy_scale;
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).max(0.0);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(img.height - 1);
         let wy = fy - y0 as f32;
-        for dx in 0..target {
+        for dx in 0..width {
             let px = bx + dx;
             if px >= canvas.width {
                 break;
             }
-            let fx = dx as f32 * sx_scale;
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).max(0.0);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(img.width - 1);
             let wx = fx - x0 as f32;
@@ -949,28 +1058,26 @@ fn blit_image_scaled(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, ta
             let p01 = sample(x0, y1);
             let p11 = sample(x1, y1);
 
-            let bilerp = |a: u8, b: u8, c: u8, d: u8| -> f32 {
-                let top = a as f32 * (1.0 - wx) + b as f32 * wx;
-                let bot = c as f32 * (1.0 - wx) + d as f32 * wx;
+            let bilerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                let top = a * (1.0 - wx) + b * wx;
+                let bot = c * (1.0 - wx) + d * wx;
                 top * (1.0 - wy) + bot * wy
             };
 
-            let src_a = bilerp(p00.a, p10.a, p01.a, p11.a) / 255.0;
-            if src_a > 0.001 {
-                let src_r = bilerp(p00.r, p10.r, p01.r, p11.r);
-                let src_g = bilerp(p00.g, p10.g, p01.g, p11.g);
-                let src_b = bilerp(p00.b, p10.b, p01.b, p11.b);
+            let src_a = bilerp(p00.a.into(), p10.a.into(), p01.a.into(), p11.a.into()) / 255.0;
+            if src_a > 0.0 {
                 let idx = py * canvas.width + px;
                 let dst = canvas.pixels[idx];
-                let blend = |fg: f32, bg: u8| -> u8 {
-                    (fg * src_a + bg as f32 * (1.0 - src_a))
-                        .round()
-                        .clamp(0.0, 255.0) as u8
+                let channel = |channel: fn(Color) -> u8, background: u8| -> u8 {
+                    let premultiply = |p: Color| channel(p) as f32 * p.a as f32 / 255.0;
+                    (bilerp(premultiply(p00), premultiply(p10), premultiply(p01), premultiply(p11))
+                        + background as f32 * (1.0 - src_a))
+                        .round() as u8
                 };
                 canvas.pixels[idx] = Color {
-                    r: blend(src_r, dst.r),
-                    g: blend(src_g, dst.g),
-                    b: blend(src_b, dst.b),
+                    r: channel(|p| p.r, dst.r),
+                    g: channel(|p| p.g, dst.g),
+                    b: channel(|p| p.b, dst.b),
                     a: 255,
                 };
             }
@@ -1023,22 +1130,74 @@ fn draw_chrome_for_snapshot(url: &str, width: f32, height: f32, theme: Theme) ->
         width,
         height,
         css_source: String::new(),
+        extension: None,
+        event_proxy: None,
         window: None,
         gpu: None,
     };
     draw_chrome(&app)
 }
 
+struct TabStrip {
+    first: usize,
+    count: usize,
+    tab_width: f32,
+}
+
+impl TabStrip {
+    fn new(width: f32, count: usize, active: usize) -> Self {
+        let available = (width - TAB_START_X - TAB_BUTTON_SIZE - 12.0).max(TAB_MIN_WIDTH);
+        let visible = count.min(((available + TAB_GAP) / (TAB_MIN_WIDTH + TAB_GAP)) as usize);
+        let first = active.saturating_sub(visible / 2).min(count - visible);
+        let tab_width = ((available + TAB_GAP) / visible.max(1) as f32 - TAB_GAP).min(TAB_MAX_WIDTH);
+        Self { first, count: visible, tab_width }
+    }
+
+    fn tab_x(&self, index: usize) -> f32 {
+        TAB_START_X + (index - self.first) as f32 * (self.tab_width + TAB_GAP)
+    }
+
+    fn close_x(&self, index: usize) -> f32 {
+        self.tab_x(index) + self.tab_width - 28.0
+    }
+
+    fn new_tab_x(&self) -> f32 {
+        self.tab_x(self.first + self.count)
+    }
+
+    fn tab_at(&self, x: f32) -> Option<usize> {
+        (self.first..self.first + self.count).find(|&index| {
+            let left = self.tab_x(index);
+            (left..left + self.tab_width).contains(&x)
+        })
+    }
+}
+
+fn elide_tab_title(label: &str, width: f32) -> String {
+    let count = label.chars().count();
+    if measure_prefix(label, count) <= width {
+        return label.to_owned();
+    }
+    let ellipsis_width = measure_prefix("…", 1);
+    if ellipsis_width > width {
+        return String::new();
+    }
+    let count = hit_test_omnibox(label, width - ellipsis_width);
+    let count = count.saturating_sub(usize::from(measure_prefix(label, count) + ellipsis_width > width));
+    let mut title: String = label.chars().take(count).collect();
+    title.push('…');
+    title
+}
+
 fn draw_chrome(app: &BrowserApp) -> Canvas {
     let w = app.width as usize;
     let h = CHROME_HEIGHT as usize;
-    let mut bar = Canvas::new(w, h);
-
     let scale = app
         .window
         .as_ref()
         .map(|win| win.scale_factor())
         .unwrap_or(1.0);
+    let mut bar = Canvas::with_scale(w, h, scale as f32);
     let hover_x = (app.cursor_pos.0 / scale) as f32;
     let hover_y = (app.cursor_pos.1 / scale) as f32;
 
@@ -1059,28 +1218,30 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
     let text_dark = theme.text_primary();
     let text_muted = theme.text_muted();
     let https_green = Color { r: 129, g: 201, b: 149, a: 255 };
-    let accent_blue = theme.accent();
 
     bar.paint_item(&DisplayCommand::SolidColor(
         tab_strip_bg,
         Rect { x: 0.0, y: 0.0, width: app.width, height: TAB_BAR_HEIGHT },
     ));
 
-    let tab_search_x = 10.0;
+    let tab_search_x = 8.0;
+    let button_y = TAB_CENTER_Y - TAB_BUTTON_SIZE / 2.0;
     let tab_search_hovered =
-        hover_y < TAB_BAR_HEIGHT && (tab_search_x..=tab_search_x + 24.0).contains(&hover_x);
+        hover_y < TAB_BAR_HEIGHT && (tab_search_x..tab_search_x + TAB_BUTTON_SIZE).contains(&hover_x);
     fill_rounded_rect(
         &mut bar,
-        Rect { x: tab_search_x, y: 6.0, width: 24.0, height: 22.0 },
-        11.0,
+        Rect { x: tab_search_x, y: button_y, width: TAB_BUTTON_SIZE, height: TAB_BUTTON_SIZE },
+        10.0,
         if tab_search_hovered { hover_bg } else { active_tab_bg },
     );
-    let chevron_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>"##;
-    blit_svg(&mut bar, tab_search_x + 4.0, 9.0, chevron_svg);
+    let chevron_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>"##;
+    blit_svg(&mut bar, tab_search_x + 6.0, TAB_CENTER_Y - 8.0, chevron_svg);
 
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let tx = TAB_START_X + i as f32 * (TAB_WIDTH + 4.0);
-        let is_hovered = hover_y < TAB_BAR_HEIGHT && hover_x >= tx && hover_x <= tx + TAB_WIDTH;
+    let strip = TabStrip::new(app.width, app.tabs.len(), app.active_tab);
+    for i in strip.first..strip.first + strip.count {
+        let tab = &app.tabs[i];
+        let tx = strip.tab_x(i);
+        let is_hovered = hover_y < TAB_BAR_HEIGHT && strip.tab_at(hover_x) == Some(i);
         let bg = if i == app.active_tab {
             active_tab_bg
         } else if is_hovered {
@@ -1091,33 +1252,20 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         let fg = if i == app.active_tab { text_dark } else { text_muted };
         fill_top_rounded_rect(
             &mut bar,
-            Rect { x: tx, y: 6.0, width: TAB_WIDTH, height: TAB_BAR_HEIGHT - 6.0 },
-            8.0,
+            Rect { x: tx, y: TAB_TOP, width: strip.tab_width, height: TAB_BAR_HEIGHT - TAB_TOP },
+            10.0,
             bg,
         );
 
-        if let Some(ref fav) = tab.favicon {
-            blit_image_scaled(&mut bar, fav, tx + 10.0, 13.0, 14);
-        } else if (tab.url == "about:newtab"
-            || tab.url == "about:blank"
-            || tab.url.starts_with("rustium://"))
-            && rustium_logo().is_some()
-        {
-            if let Some(logo) = rustium_logo() {
-                blit_image_scaled(&mut bar, logo, tx + 10.0, 13.0, 14);
-            }
+        let icon_x = tx + TAB_FAVICON_INSET;
+        let icon_y = TAB_CENTER_Y - TAB_FAVICON_SIZE as f32 / 2.0;
+        let internal = tab.url.starts_with("about:") || tab.url.starts_with("rustium://");
+        let icon = tab.favicon.as_ref().or_else(|| if internal { rustium_logo() } else { None });
+        if let Some(icon) = icon {
+            blit_image_scaled(&mut bar, icon, icon_x, icon_y, TAB_FAVICON_SIZE);
         } else {
-            let dot_color = if tab.url.starts_with("https://") {
-                accent_blue
-            } else {
-                text_muted
-            };
-            fill_rounded_rect(
-                &mut bar,
-                Rect { x: tx + 11.0, y: 16.0, width: 8.0, height: 8.0 },
-                4.0,
-                dot_color,
-            );
+            let globe = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#9aa0a6" stroke-width="1.2"><circle cx="8" cy="8" r="6.6"/><ellipse cx="8" cy="8" rx="3" ry="6.6"/><path d="M1.5 8h13"/></svg>"##;
+            blit_svg(&mut bar, icon_x, icon_y, globe);
         }
 
         let label: String = match tab.url.as_str() {
@@ -1128,44 +1276,40 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             "rustium://bookmarks" => "Bookmarks".to_string(),
             "rustium://extensions" => "Extensions".to_string(),
             "rustium://about" => "About Rustium".to_string(),
-            u => u
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .chars()
-                .take(15)
-                .collect(),
+            u => u.trim_start_matches("https://").trim_start_matches("http://").to_owned(),
         };
+        let title_x = icon_x + TAB_FAVICON_SIZE as f32 + 8.0;
+        let cx = strip.close_x(i);
+        let title_width = (cx - title_x - 4.0).max(0.0);
         bar.paint_item(&DisplayCommand::DrawText(
-            label,
+            elide_tab_title(&label, title_width),
             fg,
-            Rect { x: tx + 28.0, y: 12.0, width: TAB_WIDTH - 52.0, height: 16.0 },
+            Rect { x: title_x, y: TAB_CENTER_Y - 9.0, width: title_width, height: 18.0 },
         ));
 
-        let cx = tx + TAB_WIDTH - 22.0;
-        if is_hovered && hover_x >= cx - 2.0 && hover_x <= cx + 16.0 {
+        if is_hovered && (cx..cx + 24.0).contains(&hover_x) {
             fill_rounded_rect(
                 &mut bar,
-                Rect { x: cx - 3.0, y: 11.0, width: 18.0, height: 18.0 },
-                9.0,
+                Rect { x: cx, y: TAB_CENTER_Y - 12.0, width: 24.0, height: 24.0 },
+                12.0,
                 hover_bg,
             );
         }
-        let close_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>"##;
-        blit_svg(&mut bar, cx - 2.0, 12.0, close_svg);
+        let close_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>"##;
+        blit_svg(&mut bar, cx + 5.0, TAB_CENTER_Y - 7.0, close_svg);
     }
 
-    let plus_x = TAB_START_X + app.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
-    let plus_hovered = hover_y < TAB_BAR_HEIGHT && hover_x >= plus_x && hover_x <= plus_x + 24.0;
-    if plus_hovered {
+    let plus_x = strip.new_tab_x();
+    if hover_y < TAB_BAR_HEIGHT && (plus_x..plus_x + TAB_BUTTON_SIZE).contains(&hover_x) {
         fill_rounded_rect(
             &mut bar,
-            Rect { x: plus_x, y: 8.0, width: 22.0, height: 22.0 },
-            11.0,
+            Rect { x: plus_x, y: button_y, width: TAB_BUTTON_SIZE, height: TAB_BUTTON_SIZE },
+            14.0,
             hover_bg,
         );
     }
-    let plus_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#e8eaed"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>"##;
-    blit_svg(&mut bar, plus_x + 3.0, 11.0, plus_svg);
+    let plus_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="#e8eaed"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>"##;
+    blit_svg(&mut bar, plus_x + 6.0, TAB_CENTER_Y - 8.0, plus_svg);
 
     bar.paint_item(&DisplayCommand::SolidColor(
         toolbar_bg,
@@ -1187,30 +1331,32 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{enabled_hex}"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>"##
     );
 
+    let toolbar_center = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT / 2.0;
+    let toolbar_button_y = toolbar_center - TOOLBAR_BUTTON_SIZE / 2.0;
     for (bx, svg, enabled) in [
-        (10.0, back_svg.as_bytes(), active.can_go_back()),
-        (36.0, fwd_svg.as_bytes(), active.can_go_forward()),
-        (62.0, reload_svg.as_bytes(), true),
+        (TOOLBAR_BUTTON_X[0], back_svg.as_bytes(), active.can_go_back()),
+        (TOOLBAR_BUTTON_X[1], fwd_svg.as_bytes(), active.can_go_forward()),
+        (TOOLBAR_BUTTON_X[2], reload_svg.as_bytes(), true),
     ] {
         if enabled
             && (TAB_BAR_HEIGHT..TAB_BAR_HEIGHT + TOOLBAR_HEIGHT).contains(&hover_y)
             && hover_x >= bx
-            && hover_x <= bx + 24.0
+            && hover_x <= bx + TOOLBAR_BUTTON_SIZE
         {
             fill_rounded_rect(
                 &mut bar,
-                Rect { x: bx, y: TAB_BAR_HEIGHT + 7.0, width: 24.0, height: 24.0 },
-                12.0,
+                Rect { x: bx, y: toolbar_button_y, width: TOOLBAR_BUTTON_SIZE, height: TOOLBAR_BUTTON_SIZE },
+                TOOLBAR_BUTTON_SIZE / 2.0,
                 hover_bg,
             );
         }
-        blit_svg(&mut bar, bx + 4.0, TAB_BAR_HEIGHT + 11.0, svg);
+        blit_svg(&mut bar, bx + 9.0, toolbar_center - 8.0, svg);
     }
 
-    let ox = 96.0;
-    let oy = TAB_BAR_HEIGHT + 5.0;
-    let ow = (app.width - ox - 74.0).max(80.0);
-    let oh = TOOLBAR_HEIGHT - 10.0;
+    let ox = OMNIBOX_X;
+    let oy = toolbar_center - OMNIBOX_HEIGHT / 2.0;
+    let ow = (app.width - ox - OMNIBOX_RIGHT_INSET).max(1.0);
+    let oh = OMNIBOX_HEIGHT;
 
     fill_rounded_rect(
         &mut bar,
@@ -1240,7 +1386,7 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="{lock_hex}"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5-2.28 0-4.27 1.54-4.84 3.75-.14.54.18 1.08.72 1.22.53.14 1.08-.18 1.22-.72C9.44 3.93 10.63 3 12 3c1.65 0 3 1.35 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg>"##
         )
     };
-    blit_svg(&mut bar, ox + 10.0, oy + 7.0, lock_svg.as_bytes());
+    blit_svg(&mut bar, ox + 10.0, oy + 10.0, lock_svg.as_bytes());
     let _ = https_green;
 
     let star_x = ox + ow - 26.0;
@@ -1252,38 +1398,38 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#9aa0a6" stroke-width="2" stroke-linejoin="round"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>"##
     };
     if !is_empty {
-        blit_svg(&mut bar, star_x, oy + 7.0, star_svg.as_bytes());
+        blit_svg(&mut bar, star_x, oy + 10.0, star_svg.as_bytes());
     }
 
     let avatar_x = app.width - 62.0;
     fill_rounded_rect(
         &mut bar,
-        Rect { x: avatar_x, y: TAB_BAR_HEIGHT + 9.0, width: 20.0, height: 20.0 },
+        Rect { x: avatar_x, y: toolbar_center - 10.0, width: 20.0, height: 20.0 },
         10.0,
         Color { r: 60, g: 64, b: 67, a: 255 },
     );
     bar.paint_item(&DisplayCommand::DrawText(
         "R".to_string(),
         text_dark,
-        Rect { x: avatar_x + 5.5, y: TAB_BAR_HEIGHT + 12.0, width: 12.0, height: 14.0 },
+        Rect { x: avatar_x + 5.5, y: toolbar_center - 7.0, width: 12.0, height: 14.0 },
     ));
 
-    let menu_x = app.width - 34.0;
+    let menu_x = app.width - 38.0;
     if (TAB_BAR_HEIGHT..TAB_BAR_HEIGHT + TOOLBAR_HEIGHT).contains(&hover_y)
         && hover_x >= menu_x
-        && hover_x <= menu_x + 24.0
+        && hover_x <= menu_x + TOOLBAR_BUTTON_SIZE
     {
         fill_rounded_rect(
             &mut bar,
-            Rect { x: menu_x, y: TAB_BAR_HEIGHT + 7.0, width: 24.0, height: 24.0 },
-            12.0,
+            Rect { x: menu_x, y: toolbar_button_y, width: TOOLBAR_BUTTON_SIZE, height: TOOLBAR_BUTTON_SIZE },
+            TOOLBAR_BUTTON_SIZE / 2.0,
             hover_bg,
         );
     }
     let dots_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="#e8eaed"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>"##;
-    blit_svg(&mut bar, menu_x + 4.0, TAB_BAR_HEIGHT + 11.0, dots_svg);
+    blit_svg(&mut bar, menu_x + 9.0, toolbar_center - 8.0, dots_svg);
 
-    let text_x = ox + 30.0;
+    let text_x = OMNIBOX_TEXT_X;
 
     if let Some((sel_start, sel_end)) = app.selection_range() {
         let sx0 = text_x + measure_prefix(&app.address_bar, sel_start);
@@ -1306,13 +1452,13 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         bar.paint_item(&DisplayCommand::DrawText(
             "Search or type a URL".to_string(),
             text_muted,
-            Rect { x: text_x, y: oy + 6.0, width: ow - 36.0, height: 16.0 },
+            Rect { x: text_x, y: oy + 9.0, width: ow - 36.0, height: 16.0 },
         ));
     } else {
         bar.paint_item(&DisplayCommand::DrawText(
             app.address_bar.clone(),
             text_dark,
-            Rect { x: text_x, y: oy + 6.0, width: ow - 36.0, height: 16.0 },
+            Rect { x: text_x, y: oy + 9.0, width: ow - 36.0, height: 16.0 },
         ));
     }
 
@@ -1321,16 +1467,16 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             .min(ox + ow - 8.0);
         bar.paint_item(&DisplayCommand::SolidColor(
             text_dark,
-            Rect { x: cx, y: oy + 6.0, width: 1.5, height: oh - 12.0 },
+            Rect { x: cx, y: oy + 9.0, width: 1.5, height: oh - 12.0 },
         ));
     }
 
     let bm_y = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
     let apps_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>"##;
-    blit_svg(&mut bar, 12.0, bm_y + 6.0, apps_svg);
+    blit_svg(&mut bar, 12.0, bm_y + 9.0, apps_svg);
     bar.paint_item(&DisplayCommand::SolidColor(
         divider,
-        Rect { x: 34.0, y: bm_y + 6.0, width: 1.0, height: 14.0 },
+        Rect { x: 34.0, y: bm_y + 9.0, width: 1.0, height: 14.0 },
     ));
     for (i, (label, _)) in app.bookmarks.iter().enumerate() {
         let bx = 46.0 + i as f32 * 82.0;
@@ -1346,7 +1492,7 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         bar.paint_item(&DisplayCommand::DrawText(
             label.clone(),
             text_dark,
-            Rect { x: bx + 6.0, y: bm_y + 6.0, width: 64.0, height: 14.0 },
+            Rect { x: bx + 6.0, y: bm_y + 9.0, width: 64.0, height: 14.0 },
         ));
     }
 
@@ -1397,19 +1543,64 @@ struct GpuState {
     config: wgpu::SurfaceConfiguration,
 }
 
+enum PageFrame {
+    Bitmap(Canvas),
+    Document {
+        tree: LayerTree,
+        width: usize,
+        height: usize,
+        raster: Option<Canvas>,
+    },
+}
+
+impl From<Canvas> for PageFrame {
+    fn from(canvas: Canvas) -> Self {
+        Self::Bitmap(canvas)
+    }
+}
+
+impl PageFrame {
+    fn logical_size(&self) -> (usize, usize) {
+        match self {
+            Self::Bitmap(canvas) => (canvas.width, canvas.height),
+            Self::Document { width, height, .. } => (*width, *height),
+        }
+    }
+
+    fn rasterize(&mut self, scale: f32) -> &Canvas {
+        match self {
+            Self::Bitmap(canvas) => canvas,
+            Self::Document { tree, width, height, raster } => {
+                if raster.as_ref().is_some_and(|canvas| canvas.scale() != scale) {
+                    *raster = None;
+                }
+                raster.get_or_insert_with(|| Compositor::composite_scaled(tree, *width, *height, scale))
+            }
+        }
+    }
+}
+
+struct LoadedTab {
+    url: String,
+    canvas: PageFrame,
+    links: Vec<(Rect, String)>,
+    favicon: Option<DecodedImage>,
+}
+
 struct Tab {
     url: String,
-    canvas: Canvas,
+    canvas: PageFrame,
     links: Vec<(Rect, String)>,
     favicon: Option<DecodedImage>,
     is_secure: bool,
     cert_info: String,
     history: Vec<String>,
     history_idx: usize,
+    pending: Option<mpsc::Receiver<Result<LoadedTab, String>>>,
 }
 
 impl Tab {
-    fn new(url: String, canvas: Canvas, links: Vec<(Rect, String)>) -> Self {
+    fn new(url: String, canvas: impl Into<PageFrame>, links: Vec<(Rect, String)>) -> Self {
         let is_secure = url.starts_with("https://");
         let cert_info = if is_secure {
             "Certificate verified via rustls TLS".to_string()
@@ -1419,8 +1610,9 @@ impl Tab {
         Self {
             history: vec![url.clone()],
             history_idx: 0,
+            pending: None,
             url,
-            canvas,
+            canvas: canvas.into(),
             links,
             favicon: None,
             is_secure,
@@ -1439,20 +1631,27 @@ impl Tab {
     fn push_navigation(
         &mut self,
         url: String,
-        canvas: Canvas,
+        canvas: impl Into<PageFrame>,
         links: Vec<(Rect, String)>,
         favicon: Option<DecodedImage>,
     ) {
-        if self.url == url {
-            self.canvas = canvas;
-            self.links = links;
-            self.favicon = favicon;
-            return;
+        if self.url != url {
+            record_history(&url);
+            self.history.truncate(self.history_idx + 1);
+            self.history.push(url.clone());
+            self.history_idx = self.history.len() - 1;
         }
-        record_history(&url);
-        self.history.truncate(self.history_idx + 1);
-        self.history.push(url.clone());
-        self.history_idx = self.history.len() - 1;
+        self.replace_page(url, canvas, links, favicon);
+    }
+
+    fn replace_page(
+        &mut self,
+        url: String,
+        canvas: impl Into<PageFrame>,
+        links: Vec<(Rect, String)>,
+        favicon: Option<DecodedImage>,
+    ) {
+        self.pending = None;
         self.is_secure = url.starts_with("https://");
         self.cert_info = if self.is_secure {
             "Certificate verified via rustls TLS".to_string()
@@ -1460,10 +1659,30 @@ impl Tab {
             "Not using TLS encryption".to_string()
         };
         self.url = url;
-        self.canvas = canvas;
+        self.canvas = canvas.into();
         self.links = links;
         self.favicon = favicon;
     }
+}
+
+const CHROME_WEB_STORE: &str = "https://chromewebstore.google.com/";
+const SETTINGS_SIDEBAR_TOP: f32 = 58.0;
+const SETTINGS_SIDEBAR_ROW: f32 = 34.0;
+const SETTINGS_SIDEBAR: [(&str, &str); 6] = [
+    ("Appearance", "rustium://settings"),
+    ("History", "rustium://history"),
+    ("Downloads", "rustium://downloads"),
+    ("Bookmarks", "rustium://bookmarks"),
+    ("Extensions", CHROME_WEB_STORE),
+    ("About Rustium", "rustium://about"),
+];
+
+fn settings_sidebar_target(page_y: f32) -> Option<&'static str> {
+    if page_y < SETTINGS_SIDEBAR_TOP {
+        return None;
+    }
+    let row = ((page_y - SETTINGS_SIDEBAR_TOP) / SETTINGS_SIDEBAR_ROW) as usize;
+    SETTINGS_SIDEBAR.get(row).map(|(_, target)| *target)
 }
 
 const SESSION_FILE: &str = ".rustium_session";
@@ -1519,6 +1738,8 @@ struct BrowserApp {
     width: f32,
     height: f32,
     css_source: String,
+    extension: Option<Arc<Extension>>,
+    event_proxy: Option<EventLoopProxy<()>>,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
 }
@@ -1543,7 +1764,7 @@ const MENU_ENTRIES: &[MenuEntry] = &[
     MenuEntry::Item { label: "History", shortcut: ">", dest: "rustium://history" },
     MenuEntry::Item { label: "Downloads", shortcut: ">", dest: "rustium://downloads" },
     MenuEntry::Item { label: "Bookmarks", shortcut: ">", dest: "rustium://bookmarks" },
-    MenuEntry::Item { label: "Extensions", shortcut: ">", dest: "https://chromewebstore.google.com" },
+    MenuEntry::Item { label: "Extensions", shortcut: ">", dest: CHROME_WEB_STORE },
     MenuEntry::Separator,
     MenuEntry::Item { label: "Settings", shortcut: "Cmd+,", dest: "rustium://settings" },
     MenuEntry::Item { label: "About Rustium", shortcut: ">", dest: "rustium://about" },
@@ -1591,34 +1812,92 @@ fn menu_icon_svg(label: &str, hex: &str) -> String {
 }
 
 impl BrowserApp {
+    fn commit_navigation(&mut self, page: PageSource) {
+        let (canvas, links) = render_page(&page.url, &page.html, &self.css_source, self.width, self.height, self.extension.as_deref());
+        let favicon = fetch_favicon(&page.url, &page.html);
+        self.address_bar.clone_from(&page.url);
+        self.cursor_idx = self.address_bar.chars().count();
+        if let Some(window) = &self.window {
+            window.set_title(&format!("Rustium — {}", page.url));
+        }
+        self.tabs[self.active_tab].push_navigation(page.url, canvas, links, favicon);
+    }
+
+    fn restore_navigation(&mut self, index: usize) {
+        let url = &self.tabs[self.active_tab].history[index];
+        let Ok(page) = load_source(url) else {
+            return;
+        };
+        let (canvas, links) = render_page(&page.url, &page.html, &self.css_source, self.width, self.height, self.extension.as_deref());
+        let favicon = fetch_favicon(&page.url, &page.html);
+        self.address_bar.clone_from(&page.url);
+        self.cursor_idx = self.address_bar.chars().count();
+        self.scroll_y = 0.0;
+        if let Some(window) = &self.window {
+            window.set_title(&format!("Rustium — {}", page.url));
+        }
+        let tab = &mut self.tabs[self.active_tab];
+        tab.history_idx = index;
+        tab.history[index].clone_from(&page.url);
+        tab.replace_page(page.url, canvas, links, favicon);
+    }
+
+    fn open_web_tab(&mut self, url: &str) {
+        let Some(proxy) = self.event_proxy.clone() else { return };
+        let url = url.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let mut tab = Tab::new(url.clone(), self.tab_status("Loading…"), Vec::new());
+        tab.pending = Some(receiver);
+        // Site security is only reported after navigation has completed.
+        tab.is_secure = false;
+        tab.cert_info = "Connection pending".to_owned();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.address_bar.clone_from(&url);
+        self.cursor_idx = self.address_bar.chars().count();
+        self.address_focused = false;
+        self.sel_anchor = None;
+        self.scroll_y = 0.0;
+        self.chrome_dirty = true;
+        if let Some(window) = &self.window {
+            window.set_title(&format!("Rustium — {url}"));
+            window.request_redraw();
+        }
+
+        let (width, height) = (self.width, self.height);
+        let css = self.css_source.clone();
+        let extension = self.extension.clone();
+        std::thread::spawn(move || {
+            let result = load_source(&url).map(|page| {
+                let (canvas, links) = render_page(&page.url, &page.html, &css, width, height, extension.as_deref());
+                let favicon = fetch_favicon(&page.url, &page.html);
+                LoadedTab { url: page.url, canvas, links, favicon }
+            });
+            let _ = sender.send(result);
+            let _ = proxy.send_event(());
+        });
+    }
+
+    fn tab_status(&self, message: &str) -> Canvas {
+        let mut canvas = Canvas::with_scale(self.width as usize, self.height as usize, self.device_scale());
+        canvas.paint_item(&DisplayCommand::DrawText(
+            message.to_owned(),
+            Color { r: 32, g: 33, b: 36, a: 255 },
+            Rect { x: 24.0, y: CHROME_HEIGHT + 24.0, width: (self.width - 48.0).max(0.0), height: 20.0 },
+        ));
+        canvas
+    }
+
     fn open_internal_tab(&mut self, url: &str) {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            let owned = url.to_string();
-            if let Ok(html_src) = load_source(&owned) {
-                let (canvas, links) = render_page(&owned, &html_src, &self.css_source, self.width, self.height);
-                let fav = fetch_favicon(&owned, &html_src);
-                let mut tab = Tab::new(owned.clone(), canvas, links);
-                tab.favicon = fav;
-                self.tabs.push(tab);
-                self.active_tab = self.tabs.len() - 1;
-                self.address_bar = owned.clone();
-                self.cursor_idx = self.address_bar.chars().count();
-                self.sel_anchor = None;
-                self.scroll_y = 0.0;
-                self.chrome_dirty = true;
-                if let Some(w) = &self.window {
-                    w.set_title(&format!("Rustium — {owned}"));
-                }
-            } else {
-                log(Level::Error, "browser", &format!("failed to load {owned}"));
-            }
+        if matches!(Gurl::parse(url).scheme(), "http" | "https") {
+            self.open_web_tab(url);
             return;
         }
         let canvas = if url == "about:newtab" {
-            render_new_tab_themed(self.width, self.height, self.theme)
+            render_new_tab_themed(self.width, self.height, self.theme, self.device_scale())
         } else {
             let hist = self.tabs[self.active_tab].history.clone();
-            render_internal_page(url, self.width, self.height, self.theme, &hist)
+            render_internal_page(url, self.width, self.height, self.theme, &hist, self.device_scale(), self.extension.as_deref())
         };
         self.tabs.push(Tab::new(url.to_string(), canvas, Vec::new()));
         self.active_tab = self.tabs.len() - 1;
@@ -1646,13 +1925,18 @@ impl BrowserApp {
         }
     }
 
+    fn device_scale(&self) -> f32 {
+        self.window.as_ref().map_or(1.0, |window| window.scale_factor() as f32)
+    }
+
     fn refresh_internal_tabs(&mut self) {
+        let scale = self.device_scale();
         let hist = self.tabs[self.active_tab].history.clone();
         for tab in &mut self.tabs {
             if tab.url == "about:newtab" {
-                tab.canvas = render_new_tab_themed(self.width, self.height, self.theme);
+                tab.canvas = render_new_tab_themed(self.width, self.height, self.theme, scale).into();
             } else if tab.url.starts_with("rustium://") {
-                tab.canvas = render_internal_page(&tab.url, self.width, self.height, self.theme, &hist);
+                tab.canvas = render_internal_page(&tab.url, self.width, self.height, self.theme, &hist, scale, self.extension.as_deref()).into();
             }
         }
     }
@@ -1692,18 +1976,22 @@ impl ApplicationHandler for BrowserApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let title = self.tabs[self.active_tab].url.clone();
-            let mut attrs = Window::default_attributes()
+            let attrs = Window::default_attributes()
                 .with_title(format!("Rustium — {title}"))
                 .with_inner_size(LogicalSize::new(self.width as f64, self.height as f64));
-            if let Some(logo) = rustium_logo() {
-                let mut rgba = Vec::with_capacity(logo.pixels.len() * 4);
-                for px in &logo.pixels {
-                    rgba.extend_from_slice(&[px.r, px.g, px.b, px.a]);
-                }
-                if let Ok(icon) = winit::window::Icon::from_rgba(rgba, logo.width as u32, logo.height as u32) {
-                    attrs = attrs.with_window_icon(Some(icon));
-                }
-            }
+            #[cfg(target_os = "macos")]
+            set_macos_application_icon();
+            #[cfg(not(target_os = "macos"))]
+            let attrs = {
+                let icon = rustium_logo().and_then(|logo| {
+                    let mut rgba = Vec::with_capacity(logo.pixels.len() * 4);
+                    for pixel in &logo.pixels {
+                        rgba.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+                    }
+                    winit::window::Icon::from_rgba(rgba, logo.width as u32, logo.height as u32).ok()
+                });
+                attrs.with_window_icon(icon)
+            };
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
             window.focus_window();
             let size = window.inner_size();
@@ -1749,6 +2037,7 @@ impl ApplicationHandler for BrowserApp {
             surface.configure(&device, &config);
 
             self.window = Some(window);
+            self.refresh_internal_tabs();
             self.gpu = Some(GpuState {
                 surface,
                 device,
@@ -1775,7 +2064,7 @@ impl ApplicationHandler for BrowserApp {
                 let logical_x = (position.x / scale) as f32;
                 let logical_y = (position.y / scale) as f32;
                 if self.dragging_omnibox {
-                    self.cursor_idx = hit_test_omnibox(&self.address_bar, logical_x - 126.0);
+                    self.cursor_idx = hit_test_omnibox(&self.address_bar, logical_x - OMNIBOX_TEXT_X);
                     self.reset_blink();
                     self.chrome_dirty = true;
                     if let Some(w) = &self.window {
@@ -1825,18 +2114,18 @@ impl ApplicationHandler for BrowserApp {
                                 self.tabs.clear();
                                 for url in urls {
                                     if url.starts_with("rustium://") {
-                                        let canvas = render_internal_page(&url, self.width, self.height, self.theme, &[]);
+                                        let canvas = render_internal_page(&url, self.width, self.height, self.theme, &[], self.device_scale(), self.extension.as_deref());
                                         self.tabs.push(Tab::new(url, canvas, Vec::new()));
-                                    } else if let Ok(html_src) = load_source(&url) {
-                                        let (canvas, links) = render_page(&url, &html_src, &self.css_source, self.width, self.height);
-                                        let fav = fetch_favicon(&url, &html_src);
-                                        let mut tab = Tab::new(url, canvas, links);
+                                    } else if let Ok(page) = load_source(&url) {
+                                        let (canvas, links) = render_page(&page.url, &page.html, &self.css_source, self.width, self.height, self.extension.as_deref());
+                                        let fav = fetch_favicon(&page.url, &page.html);
+                                        let mut tab = Tab::new(page.url, canvas, links);
                                         tab.favicon = fav;
                                         self.tabs.push(tab);
                                     }
                                 }
                                 if self.tabs.is_empty() {
-                                    self.tabs.push(Tab::new("about:newtab".to_string(), render_new_tab_themed(self.width, self.height, self.theme), Vec::new()));
+                                    self.tabs.push(Tab::new("about:newtab".to_string(), render_new_tab_themed(self.width, self.height, self.theme, self.device_scale()), Vec::new()));
                                 }
                                 self.active_tab = 0;
                                 let u = self.tabs[0].url.clone();
@@ -1877,9 +2166,10 @@ impl ApplicationHandler for BrowserApp {
                     self.chrome_dirty = true;
                 }
                 if logical_y < TAB_BAR_HEIGHT {
-                    let plus_x = TAB_START_X + self.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
-                    if logical_x >= plus_x && logical_x <= plus_x + 24.0 {
-                        let blank = render_new_tab(self.width, self.height);
+                    let strip = TabStrip::new(self.width, self.tabs.len(), self.active_tab);
+                    let plus_x = strip.new_tab_x();
+                    if (plus_x..plus_x + TAB_BUTTON_SIZE).contains(&logical_x) {
+                        let blank = render_new_tab_themed(self.width, self.height, self.theme, self.device_scale());
                         self.tabs.push(Tab::new(
                             "about:newtab".to_string(),
                             blank,
@@ -1890,119 +2180,71 @@ impl ApplicationHandler for BrowserApp {
                         self.cursor_idx = 0;
                         self.sel_anchor = None;
                         self.scroll_y = 0.0;
-                    } else if logical_x >= TAB_START_X {
-                        let idx = ((logical_x - TAB_START_X) / (TAB_WIDTH + 4.0)) as usize;
-                        if idx < self.tabs.len() {
-                            let tx = TAB_START_X + idx as f32 * (TAB_WIDTH + 4.0);
-                            let close_x = tx + TAB_WIDTH - 22.0;
-                            if logical_x >= close_x && logical_x <= tx + TAB_WIDTH - 4.0 {
-                                if self.tabs.len() == 1 {
-                                    let _ = fs::remove_file(SESSION_FILE);
-                                    event_loop.exit();
-                                    return;
-                                }
-                                self.tabs.remove(idx);
-                                if self.active_tab >= self.tabs.len() {
-                                    self.active_tab = self.tabs.len() - 1;
-                                }
-                                self.address_bar = if self.tabs[self.active_tab].url == "about:newtab" {
-                                    String::new()
-                                } else {
-                                    self.tabs[self.active_tab].url.clone()
-                                };
-                                self.cursor_idx = self.address_bar.chars().count();
-                                self.sel_anchor = None;
-                                self.scroll_y = 0.0;
-                                if let Some(w) = &self.window {
-                                    w.set_title(&format!("Rustium — {}", self.tabs[self.active_tab].url));
-                                }
+                    } else if let Some(idx) = strip.tab_at(logical_x) {
+                        let close_x = strip.close_x(idx);
+                        if (close_x..close_x + 24.0).contains(&logical_x)
+                            && (TAB_CENTER_Y - 12.0..TAB_CENTER_Y + 12.0).contains(&logical_y)
+                        {
+                            if self.tabs.len() == 1 {
+                                let _ = fs::remove_file(SESSION_FILE);
+                                event_loop.exit();
+                                return;
+                            }
+                            self.tabs.remove(idx);
+                            if idx < self.active_tab {
+                                self.active_tab -= 1;
+                            }
+                            if self.active_tab >= self.tabs.len() {
+                                self.active_tab = self.tabs.len() - 1;
+                            }
+                            self.address_bar = if self.tabs[self.active_tab].url == "about:newtab" {
+                                String::new()
                             } else {
-                                self.active_tab = idx;
-                                self.address_bar = if self.tabs[idx].url == "about:newtab" {
-                                    String::new()
-                                } else {
-                                    self.tabs[idx].url.clone()
-                                };
-                                self.cursor_idx = self.address_bar.chars().count();
-                                self.sel_anchor = None;
-                                self.scroll_y = 0.0;
-                                if let Some(w) = &self.window {
-                                    w.set_title(&format!("Rustium — {}", self.tabs[idx].url));
-                                }
+                                self.tabs[self.active_tab].url.clone()
+                            };
+                            self.cursor_idx = self.address_bar.chars().count();
+                            self.sel_anchor = None;
+                            self.scroll_y = 0.0;
+                            if let Some(w) = &self.window {
+                                w.set_title(&format!("Rustium — {}", self.tabs[self.active_tab].url));
+                            }
+                        } else {
+                            self.active_tab = idx;
+                            self.address_bar = if self.tabs[idx].url == "about:newtab" {
+                                String::new()
+                            } else {
+                                self.tabs[idx].url.clone()
+                            };
+                            self.cursor_idx = self.address_bar.chars().count();
+                            self.sel_anchor = None;
+                            self.scroll_y = 0.0;
+                            if let Some(w) = &self.window {
+                                w.set_title(&format!("Rustium — {}", self.tabs[idx].url));
                             }
                         }
                     }
                     self.address_focused = false;
                 } else if logical_y < TAB_BAR_HEIGHT + TOOLBAR_HEIGHT {
-                    if (10.0..=34.0).contains(&logical_x) && self.tabs[self.active_tab].can_go_back() {
-                        let next_idx = self.tabs[self.active_tab].history_idx - 1;
-                        let url = self.tabs[self.active_tab].history[next_idx].clone();
-                        if let Ok(html_src) = load_source(&url) {
-                            let (canvas, links) = render_page(&url, &html_src, &self.css_source, self.width, self.height);
-                            let tab = &mut self.tabs[self.active_tab];
-                            tab.history_idx = next_idx;
-                            tab.url = url.clone();
-                            tab.canvas = canvas;
-                            tab.links = links;
-                            self.address_bar = if url == "about:newtab" {
-                                String::new()
-                            } else {
-                                url.clone()
-                            };
-                            self.cursor_idx = self.address_bar.chars().count();
-                            self.scroll_y = 0.0;
-                            if let Some(w) = &self.window {
-                                w.set_title(&format!("Rustium — {url}"));
-                            }
-                        }
+                    if (TOOLBAR_BUTTON_X[0]..TOOLBAR_BUTTON_X[0] + TOOLBAR_BUTTON_SIZE).contains(&logical_x) && self.tabs[self.active_tab].can_go_back() {
+                        self.restore_navigation(self.tabs[self.active_tab].history_idx - 1);
                         self.address_focused = false;
                         self.sel_anchor = None;
-                    } else if (36.0..=60.0).contains(&logical_x) && self.tabs[self.active_tab].can_go_forward() {
-                        let next_idx = self.tabs[self.active_tab].history_idx + 1;
-                        let url = self.tabs[self.active_tab].history[next_idx].clone();
-                        if let Ok(html_src) = load_source(&url) {
-                            let (canvas, links) = render_page(&url, &html_src, &self.css_source, self.width, self.height);
-                            let tab = &mut self.tabs[self.active_tab];
-                            tab.history_idx = next_idx;
-                            tab.url = url.clone();
-                            tab.canvas = canvas;
-                            tab.links = links;
-                            self.address_bar = if url == "about:newtab" {
-                                String::new()
-                            } else {
-                                url.clone()
-                            };
-                            self.cursor_idx = self.address_bar.chars().count();
-                            self.scroll_y = 0.0;
-                            if let Some(w) = &self.window {
-                                w.set_title(&format!("Rustium — {url}"));
-                            }
-                        }
+                    } else if (TOOLBAR_BUTTON_X[1]..TOOLBAR_BUTTON_X[1] + TOOLBAR_BUTTON_SIZE).contains(&logical_x) && self.tabs[self.active_tab].can_go_forward() {
+                        self.restore_navigation(self.tabs[self.active_tab].history_idx + 1);
                         self.address_focused = false;
                         self.sel_anchor = None;
-                    } else if (62.0..=86.0).contains(&logical_x) {
-                        let url = self.tabs[self.active_tab].url.clone();
-                        if let Ok(html_src) = load_source(&url) {
-                            let canvas = render_canvas(
-                                &url,
-                                &html_src,
-                                &self.css_source,
-                                self.width,
-                                self.height,
-                            );
-                            self.tabs[self.active_tab].canvas = canvas;
-                            self.scroll_y = 0.0;
-                        }
+                    } else if (TOOLBAR_BUTTON_X[2]..TOOLBAR_BUTTON_X[2] + TOOLBAR_BUTTON_SIZE).contains(&logical_x) {
+                        self.restore_navigation(self.tabs[self.active_tab].history_idx);
                         self.address_focused = false;
                         self.sel_anchor = None;
-                    } else if logical_x >= self.width - 36.0 {
+                    } else if logical_x >= self.width - 38.0 {
                         self.settings_open = !self.settings_open;
                         self.address_focused = false;
-                    } else if (96.0..=126.0).contains(&logical_x) && !self.address_bar.is_empty() {
+                    } else if (OMNIBOX_X..OMNIBOX_TEXT_X).contains(&logical_x) && !self.address_bar.is_empty() {
                         self.site_info_open = !self.site_info_open;
                         self.settings_open = false;
                         self.address_focused = false;
-                    } else if logical_x >= self.width - 104.0 && logical_x <= self.width - 74.0 && !self.address_bar.is_empty() {
+                    } else if (self.width - OMNIBOX_RIGHT_INSET - 30.0..=self.width - OMNIBOX_RIGHT_INSET).contains(&logical_x) && !self.address_bar.is_empty() {
                         let url = self.tabs[self.active_tab].url.clone();
                         if !url.starts_with("about:") {
                             if let Some(pos) = self.bookmarks.iter().position(|(_, u)| u == &url) {
@@ -2022,10 +2264,10 @@ impl ApplicationHandler for BrowserApp {
                             save_bookmarks(&self.bookmarks);
                             self.chrome_dirty = true;
                         }
-                    } else if logical_x >= 96.0 && logical_x <= self.width - 74.0 {
+                    } else if (OMNIBOX_X..=self.width - OMNIBOX_RIGHT_INSET).contains(&logical_x) {
                         self.site_info_open = false;
                         self.address_focused = true;
-                        let idx = hit_test_omnibox(&self.address_bar, logical_x - 126.0);
+                        let idx = hit_test_omnibox(&self.address_bar, logical_x - OMNIBOX_TEXT_X);
                         self.cursor_idx = idx;
                         self.sel_anchor = Some(idx);
                         self.dragging_omnibox = true;
@@ -2048,24 +2290,8 @@ impl ApplicationHandler for BrowserApp {
                             };
                             self.cursor_idx = self.address_bar.chars().count();
                             self.scroll_y = 0.0;
-                            if let Ok(html_src) = load_source(&url) {
-                                let (canvas, links) = render_page(
-                                    &url,
-                                    &html_src,
-                                    &self.css_source,
-                                    self.width,
-                                    self.height,
-                                );
-                                let fav = fetch_favicon(&url, &html_src);
-                                self.tabs[self.active_tab].push_navigation(
-                                    url.clone(),
-                                    canvas,
-                                    links,
-                                    fav,
-                                );
-                                if let Some(w) = &self.window {
-                                    w.set_title(&format!("Rustium — {url}"));
-                                }
+                            if let Ok(page) = load_source(&url) {
+                                self.commit_navigation(page);
                             }
                             break;
                         }
@@ -2077,22 +2303,12 @@ impl ApplicationHandler for BrowserApp {
                     if cur_url.starts_with("rustium://") {
                         let page_y = logical_y - CHROME_HEIGHT + self.scroll_y;
                         if logical_x < 190.0 {
-                            let idx = ((page_y - 58.0) / 34.0) as isize;
-                            let dest = match idx {
-                                0 => Some("rustium://settings"),
-                                1 => Some("rustium://history"),
-                                2 => Some("rustium://downloads"),
-                                3 => Some("rustium://bookmarks"),
-                                4 => Some("https://chromewebstore.google.com"),
-                                5 => Some("rustium://about"),
-                                _ => None,
-                            };
-                            if let Some(url) = dest {
+                            if let Some(url) = settings_sidebar_target(page_y) {
                                 if url.starts_with("https://") || url.starts_with("http://") {
                                     self.open_internal_tab(url);
                                 } else {
                                     let hist = self.tabs[self.active_tab].history.clone();
-                                    let canvas = render_internal_page(url, self.width, self.height, self.theme, &hist);
+                                    let canvas = render_internal_page(url, self.width, self.height, self.theme, &hist, self.device_scale(), self.extension.as_deref());
                                     self.tabs[self.active_tab].push_navigation(url.to_string(), canvas, Vec::new(), None);
                                     self.address_bar = url.to_string();
                                     self.cursor_idx = self.address_bar.chars().count();
@@ -2131,24 +2347,8 @@ impl ApplicationHandler for BrowserApp {
                         self.cursor_idx = self.address_bar.chars().count();
                         self.scroll_y = 0.0;
                         match load_source(&url) {
-                            Ok(html_src) => {
-                                let (canvas, links) = render_page(
-                                    &url,
-                                    &html_src,
-                                    &self.css_source,
-                                    self.width,
-                                    self.height,
-                                );
-                                let fav = fetch_favicon(&url, &html_src);
-                                self.tabs[self.active_tab].push_navigation(
-                                    url.clone(),
-                                    canvas,
-                                    links,
-                                    fav,
-                                );
-                                if let Some(w) = &self.window {
-                                    w.set_title(&format!("Rustium — {url}"));
-                                }
+                            Ok(page) => {
+                                self.commit_navigation(page);
                             }
                             Err(err) => {
                                 log(Level::Error, "browser", &format!("failed to load {url}: {err}"));
@@ -2187,7 +2387,7 @@ impl ApplicationHandler for BrowserApp {
                         self.sel_anchor = None;
                         self.scroll_y = 0.0;
                         if url == "about:newtab" || url == "about:blank" {
-                            let canvas = render_new_tab_themed(self.width, self.height, self.theme);
+                            let canvas = render_new_tab_themed(self.width, self.height, self.theme, self.device_scale());
                             self.tabs[self.active_tab].push_navigation(url, canvas, Vec::new(), None);
                             if let Some(w) = &self.window {
                                 w.set_title("Rustium — New Tab");
@@ -2197,7 +2397,7 @@ impl ApplicationHandler for BrowserApp {
                         }
                         if url.starts_with("rustium://") {
                             let hist = self.tabs[self.active_tab].history.clone();
-                            let canvas = render_internal_page(&url, self.width, self.height, self.theme, &hist);
+                            let canvas = render_internal_page(&url, self.width, self.height, self.theme, &hist, self.device_scale(), self.extension.as_deref());
                             self.tabs[self.active_tab].push_navigation(url.clone(), canvas, Vec::new(), None);
                             if let Some(w) = &self.window {
                                 w.set_title(&format!("Rustium — {url}"));
@@ -2206,23 +2406,9 @@ impl ApplicationHandler for BrowserApp {
                             return;
                         }
                         match load_source(&url) {
-                            Ok(html_src) => {
-                                let (canvas, links) = render_page(
-                                    &url,
-                                    &html_src,
-                                    &self.css_source,
-                                    self.width,
-                                    self.height,
-                                );
-                                let fav = fetch_favicon(&url, &html_src);
-                                self.tabs[self.active_tab].push_navigation(
-                                    url.clone(),
-                                    canvas,
-                                    links,
-                                    fav,
-                                );
+                            Ok(page) => {
+                                self.commit_navigation(page);
                                 if let Some(w) = &self.window {
-                                    w.set_title(&format!("Rustium — {url}"));
                                     w.request_redraw();
                                 }
                             }
@@ -2426,8 +2612,16 @@ impl ApplicationHandler for BrowserApp {
                     w.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.refresh_internal_tabs();
+                self.chrome_dirty = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
-                if self.chrome_dirty || self.chrome_cache.is_none() {
+                let scale = self.device_scale();
+                if self.chrome_dirty || self.chrome_cache.as_ref().is_none_or(|bar| bar.scale() != scale) {
                     self.chrome_cache = Some(draw_chrome(self));
                     self.chrome_dirty = false;
                 }
@@ -2435,7 +2629,12 @@ impl ApplicationHandler for BrowserApp {
                     if let wgpu::CurrentSurfaceTexture::Success(frame) =
                         gpu.surface.get_current_texture()
                     {
-                        let canvas = &self.tabs[self.active_tab].canvas;
+                        let active = &mut self.tabs[self.active_tab];
+                        let is_dark_page = active.url == "about:newtab" || active.url.starts_with("rustium://");
+                        let active_url = &active.url;
+                        let active_secure = active.is_secure;
+                        let active_certificate = &active.cert_info;
+                        let canvas = active.canvas.rasterize(scale);
 
                         let dst_w = gpu.config.width.max(1) as usize;
                         let dst_h = gpu.config.height.max(1) as usize;
@@ -2446,33 +2645,25 @@ impl ApplicationHandler for BrowserApp {
                         if self.upload_buf.capacity() < needed {
                             self.upload_buf.reserve(needed - self.upload_buf.capacity());
                         }
-                        let is_dark_page = self.tabs[self.active_tab].url == "about:newtab"
-                            || self.tabs[self.active_tab].url.starts_with("rustium://");
                         let pad_color = if is_dark_page {
-                            let bg = self.theme.tab_strip_bg();
-                            [bg.r, bg.g, bg.b, 255]
+                            self.theme.tab_strip_bg()
                         } else {
-                            [255u8, 255, 255, 255]
+                            Color { r: 255, g: 255, b: 255, a: 255 }
                         };
-                        let pad_px = if bgra {
-                            [pad_color[2], pad_color[1], pad_color[0], 255]
-                        } else {
-                            pad_color
+                        let scroll = (self.scroll_y * canvas.scale()).round() as usize;
+                        let page_coordinates = |coordinate: usize| {
+                            if canvas.scale() == scale {
+                                coordinate
+                            } else {
+                                (coordinate as f32 * canvas.scale() / scale) as usize
+                            }
                         };
-                        let scroll = self.scroll_y as usize;
-                        let chrome_h = CHROME_HEIGHT as usize;
-                        let cw = canvas.width;
-                        let ch = canvas.height;
-                        let bw = bar_canvas.width;
-                        let log_w = self.width.max(1.0) as usize;
-                        let log_h = self.height.max(1.0) as usize;
-                        let sx_lut: Vec<usize> = (0..dst_w).map(|x| (x * log_w) / dst_w).collect();
 
                         let mut menu_overlay: Option<(f32, f32, Canvas)> = None;
                         if !self.restore_urls.is_empty() && !self.settings_open && !self.site_info_open {
                             let mw = 260usize;
                             let mh = 88usize;
-                            let mut mc = new_transparent_canvas(mw, mh);
+                            let mut mc = new_transparent_canvas(mw, mh, scale);
                             fill_rounded_rect_alpha(&mut mc, Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 }, 12.0, self.theme.hover_bg());
                             fill_rounded_rect_alpha(&mut mc, Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 }, 11.0, self.theme.toolbar_bg());
                             mc.paint_item(&DisplayCommand::DrawText("Restore pages?".to_string(), self.theme.text_primary(), Rect { x: 16.0, y: 14.0, width: 228.0, height: 18.0 }));
@@ -2482,30 +2673,29 @@ impl ApplicationHandler for BrowserApp {
                             mc.paint_item(&DisplayCommand::DrawText("Dismiss".to_string(), self.theme.text_primary(), Rect { x: 160.0, y: 54.0, width: 70.0, height: 16.0 }));
                             menu_overlay = Some((self.width - mw as f32 - 12.0, CHROME_HEIGHT + 8.0, mc));
                         } else if self.site_info_open {
-                            let active = &self.tabs[self.active_tab];
                             let mw = 280usize;
                             let mh = 92usize;
-                            let mut mc = new_transparent_canvas(mw, mh);
+                            let mut mc = new_transparent_canvas(mw, mh, scale);
                             fill_rounded_rect_alpha(&mut mc, Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 }, 12.0, self.theme.hover_bg());
                             fill_rounded_rect_alpha(&mut mc, Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 }, 11.0, self.theme.toolbar_bg());
-                            let status = if active.is_secure {
+                            let status = if active_secure {
                                 "Connection is secure"
                             } else {
                                 "Connection is not secure"
                             };
-                            let status_color = if active.is_secure {
+                            let status_color = if active_secure {
                                 Color { r: 129, g: 201, b: 149, a: 255 }
                             } else {
                                 self.theme.text_muted()
                             };
                             mc.paint_item(&DisplayCommand::DrawText(status.to_string(), status_color, Rect { x: 16.0, y: 16.0, width: 248.0, height: 18.0 }));
-                            mc.paint_item(&DisplayCommand::DrawText(active.cert_info.clone(), self.theme.text_muted(), Rect { x: 16.0, y: 42.0, width: 248.0, height: 16.0 }));
-                            mc.paint_item(&DisplayCommand::DrawText(active.url.clone(), self.theme.text_primary(), Rect { x: 16.0, y: 64.0, width: 248.0, height: 16.0 }));
-                            menu_overlay = Some((96.0, TAB_BAR_HEIGHT + TOOLBAR_HEIGHT, mc));
+                            mc.paint_item(&DisplayCommand::DrawText(active_certificate.clone(), self.theme.text_muted(), Rect { x: 16.0, y: 42.0, width: 248.0, height: 16.0 }));
+                            mc.paint_item(&DisplayCommand::DrawText(active_url.clone(), self.theme.text_primary(), Rect { x: 16.0, y: 64.0, width: 248.0, height: 16.0 }));
+                            menu_overlay = Some((OMNIBOX_X, TAB_BAR_HEIGHT + TOOLBAR_HEIGHT, mc));
                         } else if self.settings_open {
                             let mw = MENU_WIDTH as usize;
                             let mh = menu_total_height() as usize;
-                            let mut mc = new_transparent_canvas(mw, mh);
+                            let mut mc = new_transparent_canvas(mw, mh, scale);
                             fill_rounded_rect_alpha(
                                 &mut mc,
                                 Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 },
@@ -2580,74 +2770,32 @@ impl ApplicationHandler for BrowserApp {
                             }
                         };
 
+                        let menu_overlay = menu_overlay.map(|(x, y, canvas)| {
+                            ((x * scale).round() as usize, (y * scale).round() as usize, canvas)
+                        });
                         for y in 0..dst_h {
-                            let sy = (y * log_h) / dst_h;
-                            if sy < chrome_h {
-                                let row_off = sy * bw;
-                                for &sx in &sx_lut {
-                                    let bg_px = bar_canvas.pixels[row_off + sx.min(bw - 1)];
-                                    let px = if let Some((mx, my, ref mc)) = menu_overlay {
-                                        let mx = mx as usize;
-                                        let my = my as usize;
-                                        if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
-                                            blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
-                                        } else {
-                                            bg_px
-                                        }
+                            let page_y = page_coordinates(y) + scroll;
+                            for x in 0..dst_w {
+                                let bg = if y < bar_canvas.height {
+                                    bar_canvas.pixels[y * bar_canvas.width + x.min(bar_canvas.width - 1)]
+                                } else {
+                                    let page_x = page_coordinates(x);
+                                    if page_y < canvas.height && page_x < canvas.width {
+                                        canvas.pixels[page_y * canvas.width + page_x]
                                     } else {
-                                        bg_px
-                                    };
-                                    if bgra {
-                                        self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
-                                    } else {
-                                        self.upload_buf.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+                                        pad_color
                                     }
-                                }
-                            } else if sy + scroll < ch {
-                                let row_off = (sy + scroll) * cw;
-                                for &sx in &sx_lut {
-                                    if sx >= cw {
-                                        let bg_px = Color { r: pad_color[0], g: pad_color[1], b: pad_color[2], a: 255 };
-                                        let px = if let Some((mx, my, ref mc)) = menu_overlay {
-                                            let mx = mx as usize;
-                                            let my = my as usize;
-                                            if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
-                                                blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
-                                            } else {
-                                                bg_px
-                                            }
-                                        } else {
-                                            bg_px
-                                        };
-                                        if bgra {
-                                            self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
-                                        } else {
-                                            self.upload_buf.extend_from_slice(&[px.r, px.g, px.b, px.a]);
-                                        }
-                                        continue;
+                                };
+                                let px = match &menu_overlay {
+                                    Some((mx, my, menu))
+                                        if x >= *mx && y >= *my && x - mx < menu.width && y - my < menu.height =>
+                                    {
+                                        blend_overlay(menu.pixels[(y - my) * menu.width + (x - mx)], bg)
                                     }
-                                    let bg_px = canvas.pixels[row_off + sx];
-                                    let px = if let Some((mx, my, ref mc)) = menu_overlay {
-                                        let mx = mx as usize;
-                                        let my = my as usize;
-                                        if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
-                                            blend_overlay(mc.pixels[(sy - my) * mc.width + (sx - mx)], bg_px)
-                                        } else {
-                                            bg_px
-                                        }
-                                    } else {
-                                        bg_px
-                                    };
-                                    if bgra {
-                                        self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
-                                    } else {
-                                        self.upload_buf.extend_from_slice(&[px.r, px.g, px.b, px.a]);
-                                    }
-                                }
-                            } else {
-                                for _ in 0..dst_w {
-                                    self.upload_buf.extend_from_slice(&pad_px);
-                                }
+                                    _ => bg,
+                                };
+                                let color = if bgra { [px.b, px.g, px.r, px.a] } else { [px.r, px.g, px.b, px.a] };
+                                self.upload_buf.extend_from_slice(&color);
                             }
                         }
                         gpu.queue.write_texture(
@@ -2674,6 +2822,46 @@ impl ApplicationHandler for BrowserApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        for index in 0..self.tabs.len() {
+            let Some(receiver) = &self.tabs[index].pending else { continue };
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => Err("tab load stopped".to_owned()),
+            };
+            let error_canvas = result.as_ref().err().map(|_| self.tab_status("Could not load this page."));
+            let tab = &mut self.tabs[index];
+            tab.pending = None;
+            match result {
+                Ok(page) => {
+                    tab.history[tab.history_idx].clone_from(&page.url);
+                    tab.replace_page(page.url, page.canvas, page.links, page.favicon);
+                }
+                Err(error) => {
+                    log(Level::Warn, "browser", &format!("{}: {error}", tab.url));
+                    tab.cert_info = "Connection unavailable".to_owned();
+                    if let Some(canvas) = error_canvas {
+                        tab.canvas = canvas.into();
+                    }
+                }
+            }
+            if index == self.active_tab {
+                if !self.address_focused {
+                    self.address_bar.clone_from(&tab.url);
+                    self.cursor_idx = self.address_bar.chars().count();
+                }
+                if let Some(window) = &self.window {
+                    window.set_title(&format!("Rustium — {}", tab.url));
+                }
+            }
+            self.chrome_dirty = true;
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -2712,13 +2900,17 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
 
 fn run_gui(
     title: String,
-    canvas: Canvas,
+    canvas: impl Into<PageFrame>,
     links: Vec<(Rect, String)>,
+    favicon: Option<DecodedImage>,
     css_source: String,
+    extension: Option<Extension>,
 ) -> Result<(), String> {
-    let width = canvas.width as f32;
-    let height = canvas.height as f32;
-    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let canvas = canvas.into();
+    let (width, height) = canvas.logical_size();
+    let (width, height) = (width as f32, height as f32);
+    let event_loop = EventLoop::<()>::with_user_event().build().map_err(|e| e.to_string())?;
+    let event_proxy = Some(event_loop.create_proxy());
     event_loop.set_control_flow(ControlFlow::Wait);
     let initial_bar = if title == "about:newtab" {
         String::new()
@@ -2731,6 +2923,8 @@ fn run_gui(
     } else {
         Vec::new()
     };
+    let mut tab = Tab::new(title, canvas, links);
+    tab.favicon = favicon;
     let mut app = BrowserApp {
         address_bar: initial_bar,
         theme: Theme::Dark,
@@ -2749,13 +2943,15 @@ fn run_gui(
         chrome_cache: None,
         upload_buf: Vec::new(),
         scroll_y: 0.0,
-        tabs: vec![Tab::new(title, canvas, links)],
+        tabs: vec![tab],
         active_tab: 0,
         modifiers: Modifiers::default(),
         bookmarks: load_bookmarks(),
         width,
         height,
         css_source,
+        extension: extension.map(Arc::new),
+        event_proxy,
         window: None,
         gpu: None,
     };
@@ -2770,4 +2966,159 @@ fn write_ppm(path: &str, canvas: &Canvas) -> std::io::Result<()> {
         data.push(px.b);
     }
     fs::write(path, data)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn extensions_shortcuts_target_the_same_store() {
+        use super::{settings_sidebar_target, MenuEntry, CHROME_WEB_STORE, MENU_ENTRIES};
+
+        assert_eq!(settings_sidebar_target(201.0), Some(CHROME_WEB_STORE));
+        assert_eq!(settings_sidebar_target(57.0), None);
+        assert!(MENU_ENTRIES.iter().any(|entry| {
+            matches!(entry, MenuEntry::Item { label: "Extensions", dest, .. } if *dest == CHROME_WEB_STORE)
+        }));
+    }
+
+    use super::{collect_page_styles, css, html, normalize_url, render_page, style, Color};
+    use super::{decode_inline_favicon, favicon_candidates, TabStrip, TAB_BUTTON_SIZE, TAB_MAX_WIDTH};
+    use rustium_url::Gurl;
+
+    #[test]
+    fn favicon_candidates_prefer_retina_sizes_and_keep_the_origin_fallback() {
+        let page = Gurl::parse("https://example.test/page");
+        let candidates = favicon_candidates(
+            &page,
+            r#"<html><head>
+                <base href="/static/">
+                <link rel="apple-touch-icon" href="touch.png" sizes="180x180">
+                <link rel="shortcut icon" href="small.ico" sizes="16x16">
+                <link rel="icon" href="retina.png" sizes="32x32">
+                <link rel="icon" href="other.png" sizes="32x32">
+                <link rel="icon" href="retina.png" sizes="32x32">
+            </head></html>"#,
+            32,
+        );
+        let urls: Vec<_> = candidates.iter().map(Gurl::spec).collect();
+        assert_eq!(urls, [
+            "https://example.test/static/retina.png",
+            "https://example.test/static/other.png",
+            "https://example.test/static/small.ico",
+            "https://example.test/favicon.ico",
+        ]);
+    }
+
+    #[test]
+    fn inline_svg_favicon_preserves_aspect_ratio_and_transparency() {
+        let url = concat!(
+            "data:image/svg+xml,",
+            "%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='8'%3E",
+            "%3Crect%20width='16'%20height='8'%20fill='red'%20opacity='0.5'/%3E%3C/svg%3E"
+        );
+        let icon = decode_inline_favicon(url, 32).unwrap();
+        assert_eq!((icon.width, icon.height), (32, 16));
+        assert_eq!(icon.pixels[0].r, 255);
+        assert!((127..=128).contains(&icon.pixels[0].a));
+    }
+
+    #[test]
+    fn tab_strip_keeps_active_tab_and_new_tab_button_inside_the_window() {
+        let wide = TabStrip::new(900.0, 2, 0);
+        assert_eq!(wide.tab_width, TAB_MAX_WIDTH);
+        let narrow = TabStrip::new(480.0, 12, 10);
+        assert!(narrow.count < 12);
+        assert_eq!(narrow.tab_at(narrow.close_x(10)), Some(10));
+        assert_eq!(narrow.tab_at(narrow.new_tab_x()), None);
+        assert!(narrow.new_tab_x() + TAB_BUTTON_SIZE <= 480.0);
+    }
+
+    #[test]
+    fn rasterizes_page_text_at_the_device_scale() {
+        let (mut page, _) = render_page(
+            "https://example.test/",
+            "<html><body><p>Rustium text clarity</p></body></html>",
+            "",
+            180.0,
+            160.0,
+            None,
+        );
+        let normal = page.rasterize(1.0);
+        let (width, height) = (normal.width, normal.height);
+        let normal_pixels = normal.pixels.clone();
+        let retina = page.rasterize(2.0);
+        assert_eq!((retina.width, retina.height), (2 * width, 2 * height));
+        if rustium_blink::font::system_font().is_some() {
+            assert!(retina.pixels.iter().enumerate().any(|(index, pixel)| {
+                let x = index % retina.width;
+                let y = index / retina.width;
+                *pixel != normal_pixels[(y / 2) * width + x / 2]
+            }));
+        }
+        assert_eq!(page.rasterize(1.0).pixels, normal_pixels);
+    }
+
+    #[test]
+    fn applies_external_and_inline_styles_in_document_order() {
+        let dom = html::parse(
+            r#"<html><head>
+                <style>article { background: red; }</style>
+                <link rel="StyleSheet" href="site.css">
+                <link rel="alternate stylesheet" href="alternate.css">
+                <link rel="stylesheet" href="print.css" media="print">
+                <style>article { color: green; }</style>
+            </head><body><article>Styled</article></body></html>"#,
+        );
+        let mut sheet = css::parse("");
+        collect_page_styles(&dom, &mut sheet, &mut |url| {
+            assert_eq!(url, "site.css");
+            Some(b"article { background-color: blue; color: red; }".to_vec())
+        });
+        let styled = style::style_tree(&dom, &sheet);
+        let article = &styled.children[0].children[1].children[0];
+        assert_eq!(
+            article.value("background-color"),
+            Some(&css::Value::Color(Color { r: 0, g: 0, b: 255, a: 255 }))
+        );
+        assert_eq!(
+            article.value("color"),
+            Some(&css::Value::Color(Color { r: 0, g: 128, b: 0, a: 255 }))
+        );
+    }
+
+    #[test]
+    fn resolves_links_in_rendered_pages() {
+        let (_, links) = render_page(
+            "https://example.test/dir/page?old=1",
+            r##"<html><body>
+                <a href="../next">Next</a>
+                <a href="?new=2">Query</a>
+                <a href="#top">Top</a>
+                <a href="//cdn.example.test/doc">Document</a>
+                <a href="//">Invalid</a>
+            </body></html>"##,
+            "",
+            320.0,
+            240.0,
+            None,
+        );
+        let targets: Vec<_> = links.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "https://example.test/next",
+                "https://example.test/dir/page?new=2",
+                "https://example.test/dir/page?old=1#top",
+                "https://cdn.example.test/doc",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_explicit_web_urls_in_the_omnibox() {
+        assert_eq!(
+            normalize_url(" HTTPS://Example.test:443/a/../b "),
+            "https://example.test/b"
+        );
+    }
 }

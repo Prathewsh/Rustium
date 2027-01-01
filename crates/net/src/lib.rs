@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use rustium_url::Gurl;
 
@@ -48,7 +50,12 @@ impl HttpRequest {
             None => self.url.path().to_string(),
         };
         let mut raw = format!("{} {} HTTP/1.1\r\n", self.method, target);
-        raw.push_str(&format!("Host: {}\r\n", self.url.host()));
+        let host = self.url.host();
+        let authority = match self.url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        raw.push_str(&format!("Host: {authority}\r\n"));
         for (k, v) in &self.headers {
             raw.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -202,14 +209,30 @@ pub fn fetch_http_with_redirects(
 }
 
 pub fn fetch_https(url: &str) -> Result<HttpResponse, NetError> {
-    let client = reqwest::blocking::Client::builder()
-        .cookie_store(true)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("Rustium/0.1")
-        .build()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+    fetch_web(url)
+}
+
+pub fn fetch_web(url: &str) -> Result<HttpResponse, NetError> {
+    fetch_web_with_url(url).map(|(_, response)| response)
+}
+
+pub fn fetch_web_with_url(url: &str) -> Result<(String, HttpResponse), NetError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, NetError>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .cookie_store(true)
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .user_agent("Rustium/0.1")
+                .build()
+                .map_err(|error| NetError::Io(error.to_string()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
 
     let resp = client.get(url).send().map_err(|e| NetError::Io(e.to_string()))?;
+    let final_url = resp.url().to_string();
     let status = resp.status();
     let mut headers = BTreeMap::new();
     for (k, v) in resp.headers() {
@@ -222,12 +245,13 @@ pub fn fetch_https(url: &str) -> Result<HttpResponse, NetError> {
         .map_err(|e| NetError::Io(e.to_string()))?
         .to_vec();
 
-    Ok(HttpResponse {
+    let response = HttpResponse {
         status_code: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("").to_string(),
         headers,
         body,
-    })
+    };
+    Ok((final_url, response))
 }
 
 pub fn fetch_http(request: &HttpRequest) -> Result<HttpResponse, NetError> {
@@ -263,6 +287,13 @@ mod tests {
         let raw = String::from_utf8(req.to_bytes().unwrap()).unwrap();
         assert!(raw.starts_with("GET /hello?a=1 HTTP/1.1\r\n"));
         assert!(raw.contains("Host: example.com\r\n"));
+    }
+
+    #[test]
+    fn serializes_canonical_request_target_and_authority() {
+        let req = HttpRequest::get(Gurl::parse("http://[::1]:8080/a b?x=1#top"));
+        let raw = String::from_utf8(req.to_bytes().unwrap()).unwrap();
+        assert!(raw.starts_with("GET /a%20b?x=1 HTTP/1.1\r\nHost: [::1]:8080\r\n"));
     }
 
     #[test]

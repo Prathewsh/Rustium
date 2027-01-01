@@ -31,7 +31,11 @@ pub struct Compositor;
 
 impl Compositor {
     pub fn composite(tree: &LayerTree, width: usize, height: usize) -> Canvas {
-        let mut canvas = Canvas::new(width, height);
+        Self::composite_scaled(tree, width, height, 1.0)
+    }
+
+    pub fn composite_scaled(tree: &LayerTree, width: usize, height: usize, scale: f32) -> Canvas {
+        let mut canvas = Canvas::with_scale(width, height, scale);
         Self::composite_layer(&mut canvas, &tree.root, 0.0, 0.0);
         canvas
     }
@@ -52,6 +56,12 @@ impl Compositor {
                     r.x += ox;
                     r.y += oy;
                     DisplayCommand::DrawText(text.clone(), *color, r)
+                }
+                DisplayCommand::DrawSizedText(text, color, rect, size) => {
+                    let mut r = *rect;
+                    r.x += ox;
+                    r.y += oy;
+                    DisplayCommand::DrawSizedText(text.clone(), *color, r, *size)
                 }
                 DisplayCommand::DrawImage(img, rect) => {
                     let mut r = *rect;

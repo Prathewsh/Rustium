@@ -12,6 +12,17 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     Simple(SimpleSelector),
+    Complex {
+        left: Box<Selector>,
+        combinator: Combinator,
+        right: SimpleSelector,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +43,13 @@ pub enum Value {
     Keyword(String),
     Length(f32, Unit),
     Color(Color),
+    GridTracks(Vec<GridTrack>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrack {
+    Fixed(f32, Unit),
+    Fraction(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +72,24 @@ pub type Specificity = (usize, usize, usize);
 
 impl Selector {
     pub fn specificity(&self) -> Specificity {
-        let Selector::Simple(ref s) = *self;
-        let a = usize::from(s.id.is_some());
-        let b = s.class.len();
-        let c = usize::from(s.tag_name.is_some());
-        (a, b, c)
+        match self {
+            Self::Simple(selector) => selector.specificity(),
+            Self::Complex { left, right, .. } => {
+                let (a, b, c) = left.specificity();
+                let (x, y, z) = right.specificity();
+                (a + x, b + y, c + z)
+            }
+        }
+    }
+}
+
+impl SimpleSelector {
+    fn specificity(&self) -> Specificity {
+        (
+            usize::from(self.id.is_some()),
+            self.class.len(),
+            usize::from(self.tag_name.is_some()),
+        )
     }
 }
 
@@ -135,45 +166,67 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_selectors(&mut self) -> Vec<Selector> {
-        let mut selectors = Vec::new();
-        loop {
-            selectors.push(Selector::Simple(self.parse_simple_selector()));
-            self.consume_whitespace();
-            match self.next_char() {
-                Some(',') => {
-                    self.pos += 1;
-                    self.consume_whitespace();
+        let prelude = self.consume_while(|ch| !matches!(ch, '{' | '}'));
+        let Some(mut selectors) = prelude
+            .split(',')
+            .map(|input| {
+                Parser {
+                    pos: 0,
+                    input: input.trim(),
                 }
-                Some('{') | None => break,
-                Some(_) => break,
-            }
-        }
-        selectors.sort_by(|a, b| b.specificity().cmp(&a.specificity()));
+                .parse_selector()
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Vec::new();
+        };
+        selectors.sort_by_key(|selector| std::cmp::Reverse(selector.specificity()));
         selectors
     }
 
-    fn parse_simple_selector(&mut self) -> SimpleSelector {
-        let mut selector = SimpleSelector::default();
+    fn parse_selector(&mut self) -> Option<Selector> {
+        let mut selector = Selector::Simple(self.parse_simple_selector()?);
         while !self.eof() {
-            match self.next_char() {
-                Some('#') => {
-                    self.pos += 1;
-                    selector.id = Some(self.parse_identifier());
+            let before = self.pos;
+            self.consume_whitespace();
+            let combinator = if self.consume_if('>') {
+                self.consume_whitespace();
+                Combinator::Child
+            } else if self.pos > before {
+                Combinator::Descendant
+            } else {
+                return None;
+            };
+            selector = Selector::Complex {
+                left: Box::new(selector),
+                combinator,
+                right: self.parse_simple_selector()?,
+            };
+        }
+        Some(selector)
+    }
+
+    fn parse_simple_selector(&mut self) -> Option<SimpleSelector> {
+        let start = self.pos;
+        let mut selector = SimpleSelector::default();
+        if !self.consume_if('*') && self.next_char().is_some_and(is_ident_char) {
+            selector.tag_name = Some(self.parse_identifier().to_ascii_lowercase());
+        }
+        while let Some(prefix @ ('#' | '.')) = self.next_char() {
+            self.pos += 1;
+            let ident = self.parse_identifier();
+            if ident.is_empty() {
+                return None;
+            }
+            if prefix == '#' {
+                if selector.id.replace(ident).is_some() {
+                    return None;
                 }
-                Some('.') => {
-                    self.pos += 1;
-                    selector.class.push(self.parse_identifier());
-                }
-                Some('*') => {
-                    self.pos += 1;
-                }
-                Some(c) if is_ident_char(c) => {
-                    selector.tag_name = Some(self.parse_identifier().to_ascii_lowercase());
-                }
-                _ => break,
+            } else {
+                selector.class.push(ident);
             }
         }
-        selector
+        (self.pos > start).then_some(selector)
     }
 
     fn parse_declarations(&mut self) -> Vec<Declaration> {
@@ -214,7 +267,12 @@ impl<'a> Parser<'a> {
         self.consume_whitespace();
         self.consume_if(':');
         self.consume_whitespace();
-        let value = self.parse_value();
+        let value = if name == "grid-template-columns" {
+            let source = self.consume_while(|c| !matches!(c, ';' | '}'));
+            parse_grid_tracks(&source).map_or_else(|| Value::Keyword(source), Value::GridTracks)
+        } else {
+            self.parse_value()
+        };
         self.consume_whitespace();
         self.consume_if(';');
         Declaration { name, value }
@@ -222,7 +280,13 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Value {
         match self.next_char() {
-            Some('0'..='9') => self.parse_length(),
+            Some('0'..='9' | '.') => self.parse_length(),
+            Some('+' | '-')
+                if self.input[self.pos + 1..]
+                    .starts_with(|c: char| c.is_ascii_digit() || c == '.') =>
+            {
+                self.parse_length()
+            }
             Some('#') => self.parse_color(),
             _ => {
                 let ident = self.parse_identifier();
@@ -275,8 +339,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_length(&mut self) -> Value {
-        let num_str = self.consume_while(|c| c.is_ascii_digit() || c == '.');
-        let num = num_str.parse::<f32>().unwrap_or(0.0);
+        let start = self.pos;
+        if !self.consume_if('-') {
+            self.consume_if('+');
+        }
+        self.consume_while(|c| c.is_ascii_digit() || c == '.');
+        let num = self.input[start..self.pos]
+            .parse::<f32>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .unwrap_or(0.0);
         let unit = if self.consume_if('%') {
             Unit::Percent
         } else {
@@ -347,6 +419,66 @@ impl<'a> Parser<'a> {
         }
         self.input[start..self.pos].to_string()
     }
+}
+
+fn parse_grid_tracks(source: &str) -> Option<Vec<GridTrack>> {
+    const MAX_TRACKS: usize = 128;
+
+    fn track(token: &str) -> Option<GridTrack> {
+        if token == "auto" {
+            return Some(GridTrack::Fraction(1.0));
+        }
+        let (number, unit) = token.split_at(
+            token
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(token.len()),
+        );
+        let number: f32 = number.parse().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        Some(match unit {
+            "fr" => GridTrack::Fraction(number),
+            "px" => GridTrack::Fixed(number, Unit::Px),
+            "em" => GridTrack::Fixed(number, Unit::Em),
+            "rem" => GridTrack::Fixed(number, Unit::Rem),
+            "%" => GridTrack::Fixed(number, Unit::Percent),
+            "" if number == 0.0 => GridTrack::Fixed(0.0, Unit::Px),
+            _ => return None,
+        })
+    }
+
+    let mut tracks = Vec::new();
+    let mut rest = source.trim();
+    while !rest.is_empty() {
+        if let Some(repeat) = rest.strip_prefix("repeat(") {
+            let (args, tail) = repeat.split_once(')')?;
+            let (count, columns) = args.split_once(',')?;
+            let count: usize = count.trim().parse().ok()?;
+            let group: Vec<_> = columns
+                .split_whitespace()
+                .map(track)
+                .collect::<Option<_>>()?;
+            if count == 0
+                || group.is_empty()
+                || group.len().checked_mul(count)? > MAX_TRACKS - tracks.len()
+            {
+                return None;
+            }
+            for _ in 0..count {
+                tracks.extend_from_slice(&group);
+            }
+            rest = tail.trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if tracks.len() == MAX_TRACKS {
+                return None;
+            }
+            tracks.push(track(&rest[..end])?);
+            rest = rest[end..].trim_start();
+        }
+    }
+    (!tracks.is_empty()).then_some(tracks)
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -432,7 +564,8 @@ mod tests {
 
     #[test]
     fn parses_rgb_and_relative_units() {
-        let decls = parse_inline_declarations("color: rgba(10, 20, 30, 0.5); margin: 2em; width: 50%;");
+        let decls =
+            parse_inline_declarations("color: rgba(10, 20, 30, 0.5); margin: 2em; width: 50%;");
         assert_eq!(
             decls[0].value,
             Value::Color(Color {

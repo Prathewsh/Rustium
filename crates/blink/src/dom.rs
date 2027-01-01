@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub data: NodeData,
     pub children: Vec<Node>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeData {
     Document,
     Element(ElementData),
@@ -14,7 +16,7 @@ pub enum NodeData {
     Comment(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementData {
     pub tag_name: String,
     pub attributes: BTreeMap<String, String>,
@@ -99,6 +101,15 @@ impl Node {
             }
         }
         None
+    }
+
+    pub fn find_by_id_mut(&mut self, id: &str) -> Option<&mut Node> {
+        if self.as_element().and_then(ElementData::id) == Some(id) {
+            return Some(self);
+        }
+        self.children
+            .iter_mut()
+            .find_map(|child| child.find_by_id_mut(id))
     }
 
     fn collect_by_tag<'a>(&'a self, target: &str, out: &mut Vec<&'a Node>) {
