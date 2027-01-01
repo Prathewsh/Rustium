@@ -50,7 +50,7 @@ impl<'a> Parser<'a> {
         if text.is_empty() {
             None
         } else {
-            Some(Node::text(text))
+            Some(Node::text(decode_entities(&text)))
         }
     }
 
@@ -81,6 +81,25 @@ impl<'a> Parser<'a> {
 
         if self_closing || VOID_ELEMENTS.contains(&tag_name.as_str()) {
             return Node::element(tag_name, attributes, Vec::new());
+        }
+
+        if tag_name == "script" || tag_name == "style" {
+            let close_tag = format!("</{tag_name}");
+            let rest = &self.input[self.pos..];
+            let lower = rest.to_ascii_lowercase();
+            let end_offset = lower.find(&close_tag).unwrap_or(rest.len());
+            let raw = rest[..end_offset].to_string();
+            self.pos += end_offset;
+            if self.starts_with("</") {
+                self.consume_until('>');
+                self.consume_if('>');
+            }
+            let children = if raw.is_empty() {
+                Vec::new()
+            } else {
+                vec![Node::text(raw)]
+            };
+            return Node::element(tag_name, attributes, children);
         }
 
         let children = self.parse_nodes();
@@ -185,6 +204,53 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn decode_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i <= 12) {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "nbsp" => Some(" ".to_string()),
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                "copy" => Some("\u{00A9}".to_string()),
+                "reg" => Some("\u{00AE}".to_string()),
+                "middot" => Some("\u{00B7}".to_string()),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(&ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse;
@@ -208,5 +274,22 @@ mod tests {
         let p = doc.find_by_tag("p");
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].text_content(), "World");
+    }
+
+    #[test]
+    fn parses_raw_script_containing_angle_brackets() {
+        let html = r#"<html><head><script>if (a < b && c > d) {}</script></head><body><p>Visible</p></body></html>"#;
+        let doc = parse(html);
+        let p = doc.find_by_tag("p");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].text_content(), "Visible");
+    }
+
+    #[test]
+    fn decodes_named_and_numeric_entities() {
+        let html = r#"<p>&copy; 2027 &amp; &nbsp;&#2361;&#x2764;</p>"#;
+        let doc = parse(html);
+        let p = doc.find_by_tag("p");
+        assert_eq!(p[0].text_content(), "\u{00A9} 2027 &  ह❤");
     }
 }

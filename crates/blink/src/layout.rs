@@ -120,8 +120,85 @@ impl<'a> LayoutBox<'a> {
     }
 
     fn layout(&mut self, containing_block: Dimensions) {
-        if matches!(self.box_type, BoxType::BlockNode(_)) {
-            self.layout_block(containing_block);
+        match self.box_type {
+            BoxType::BlockNode(_) => self.layout_block(containing_block),
+            BoxType::AnonymousBlock => self.layout_inline_container(containing_block),
+            BoxType::InlineNode(_) => self.layout_inline(containing_block),
+        }
+    }
+
+    fn layout_inline_container(&mut self, containing_block: Dimensions) {
+        self.dimensions.content.x = containing_block.content.x;
+        self.dimensions.content.y = containing_block.content.y + containing_block.content.height;
+        self.dimensions.content.width = containing_block.content.width;
+        let max_w = containing_block.content.width.max(1.0);
+        let mut cursor_x = 0.0_f32;
+        let mut cursor_y = 0.0_f32;
+        let mut line_h = 0.0_f32;
+
+        for child in &mut self.children {
+            let est_w = estimate_inline_width(child);
+            if est_w == 0.0 && child.children.is_empty() {
+                continue;
+            }
+            if cursor_x > 0.0 && cursor_x + est_w > max_w {
+                cursor_x = 0.0;
+                cursor_y += line_h.max(24.0);
+                line_h = 0.0;
+            }
+            let mut cb = self.dimensions;
+            cb.content.x = self.dimensions.content.x + cursor_x;
+            cb.content.y = self.dimensions.content.y + cursor_y;
+            cb.content.height = 0.0;
+            cb.content.width = (max_w - cursor_x).max(0.0);
+            child.layout(cb);
+            let h = child.dimensions.content.height;
+            if h > line_h {
+                line_h = h;
+            }
+            if est_w > 0.0 {
+                cursor_x += est_w + 8.0;
+            }
+        }
+        self.dimensions.content.height = cursor_y + line_h;
+    }
+
+    fn layout_inline(&mut self, containing_block: Dimensions) {
+        self.dimensions.content.x = containing_block.content.x;
+        self.dimensions.content.y = containing_block.content.y + containing_block.content.height;
+        self.dimensions.content.width = estimate_inline_width(self);
+        self.dimensions.content.height = 0.0;
+
+        if let BoxType::InlineNode(style) = self.box_type {
+            if let crate::dom::NodeData::Text(ref t) = style.node.data {
+                if !t.trim().is_empty() {
+                    self.dimensions.content.height = 22.0;
+                }
+            } else if let Some(el) = style.node.as_element() {
+                if el.tag_name == "img" {
+                    let h = el
+                        .attr("height")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(24.0);
+                    self.dimensions.content.height = h;
+                }
+            }
+        }
+        let mut inner_x = 0.0_f32;
+        for child in &mut self.children {
+            let mut cb = self.dimensions;
+            cb.content.x = self.dimensions.content.x + inner_x;
+            cb.content.height = 0.0;
+            child.layout(cb);
+            let cw = child.dimensions.content.width;
+            if cw > 0.0 {
+                inner_x += cw + 4.0;
+            }
+            self.dimensions.content.height = self
+                .dimensions
+                .content
+                .height
+                .max(child.dimensions.content.height);
         }
     }
 
@@ -254,8 +331,26 @@ impl<'a> LayoutBox<'a> {
     }
 
     fn calculate_block_height(&mut self) {
-        if let Some(Value::Length(h, Unit::Px)) = self.get_style_node().value("height") {
+        let style = self.get_style_node();
+        if let Some(Value::Length(h, Unit::Px)) = style.value("height") {
             self.dimensions.content.height = *h;
+            return;
+        }
+        if self.dimensions.content.height == 0.0 {
+            if let Some(el) = style.node.as_element() {
+                if !matches!(
+                    el.tag_name.as_str(),
+                    "head" | "title" | "style" | "script" | "meta" | "link"
+                ) {
+                    let has_text = style.node.children.iter().any(|c| match &c.data {
+                        crate::dom::NodeData::Text(t) => !t.trim().is_empty(),
+                        _ => false,
+                    });
+                    if has_text {
+                        self.dimensions.content.height = 22.0;
+                    }
+                }
+            }
         }
     }
 }
@@ -273,6 +368,62 @@ fn to_px(value: &Value) -> f32 {
     match value {
         Value::Length(f, Unit::Px) => *f,
         _ => 0.0,
+    }
+}
+
+fn estimate_inline_width(layout_box: &LayoutBox<'_>) -> f32 {
+    match layout_box.box_type {
+        BoxType::InlineNode(style) => match &style.node.data {
+            crate::dom::NodeData::Text(t) => {
+                let s = t.trim();
+                if s.is_empty() {
+                    0.0
+                } else {
+                    s.chars().count() as f32 * 7.5
+                }
+            }
+            crate::dom::NodeData::Element(el) if el.tag_name == "img" => el
+                .attr("width")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(32.0),
+            _ => layout_box
+                .children
+                .iter()
+                .map(estimate_inline_width)
+                .sum(),
+        },
+        _ => 0.0,
+    }
+}
+
+pub fn collect_links(layout_root: &LayoutBox<'_>) -> Vec<(Rect, String)> {
+    let mut out = Vec::new();
+    collect_links_rec(layout_root, &mut out);
+    out
+}
+
+fn collect_links_rec(layout_box: &LayoutBox<'_>, out: &mut Vec<(Rect, String)>) {
+    match layout_box.box_type {
+        BoxType::BlockNode(style) | BoxType::InlineNode(style) => {
+            if let Some(el) = style.node.as_element() {
+                if el.tag_name == "a" {
+                    if let Some(href) = el.attr("href") {
+                        let r = layout_box.dimensions.content;
+                        let rect = Rect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width.max(40.0),
+                            height: r.height.max(20.0),
+                        };
+                        out.push((rect, href.to_string()));
+                    }
+                }
+            }
+        }
+        BoxType::AnonymousBlock => {}
+    }
+    for child in &layout_box.children {
+        collect_links_rec(child, out);
     }
 }
 
@@ -295,5 +446,22 @@ mod tests {
         assert_eq!(child.dimensions.content.height, 40.0);
         assert_eq!(child.dimensions.content.width, 770.0);
         assert_eq!(layout.dimensions.content.height, 70.0);
+    }
+
+    #[test]
+    fn hides_head_and_stacks_text_vertically() {
+        let doc = html::parse(
+            r#"<html><head><style>body{color:red}</style></head><body><h1>Title</h1><p>Body</p></body></html>"#,
+        );
+        let sheet = css::parse("html, body, h1, p { display: block; }");
+        let styled = style::style_tree(&doc, &sheet);
+        let mut viewport = Dimensions::default();
+        viewport.content.width = 800.0;
+        let layout = layout_tree(&styled.children[0], viewport);
+        let body = &layout.children[0];
+        assert_eq!(body.children.len(), 2);
+        let h1_y = body.children[0].dimensions.content.y;
+        let p_y = body.children[1].dimensions.content.y;
+        assert!(p_y > h1_y, "expected p ({p_y}) below h1 ({h1_y})");
     }
 }

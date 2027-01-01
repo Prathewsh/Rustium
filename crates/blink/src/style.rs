@@ -18,6 +18,14 @@ impl<'a> StyledNode<'a> {
     }
 
     pub fn display(&self) -> Display {
+        if let NodeData::Element(el) = &self.node.data {
+            if matches!(
+                el.tag_name.as_str(),
+                "head" | "title" | "style" | "script" | "meta" | "link" | "noscript"
+            ) {
+                return Display::None;
+            }
+        }
         match self.value("display") {
             Some(Value::Keyword(s)) if s == "block" => Display::Block,
             Some(Value::Keyword(s)) if s == "flex" => Display::Flex,

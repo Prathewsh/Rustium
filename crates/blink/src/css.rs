@@ -82,9 +82,46 @@ impl<'a> Parser<'a> {
             if self.eof() {
                 break;
             }
+            if self.input[self.pos..].starts_with("/*") {
+                self.pos += 2;
+                if let Some(end) = self.input[self.pos..].find("*/") {
+                    self.pos += end + 2;
+                } else {
+                    self.pos = self.input.len();
+                }
+                continue;
+            }
+            if self.next_char() == Some('@') {
+                self.skip_at_rule();
+                continue;
+            }
+            let before = self.pos;
             rules.push(self.parse_rule());
+            if self.pos == before {
+                if let Some(ch) = self.next_char() {
+                    self.pos += ch.len_utf8();
+                }
+            }
         }
         rules
+    }
+
+    fn skip_at_rule(&mut self) {
+        let mut depth = 0usize;
+        while let Some(ch) = self.next_char() {
+            self.pos += ch.len_utf8();
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    if depth <= 1 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ';' if depth == 0 => break,
+                _ => {}
+            }
+        }
     }
 
     fn parse_rule(&mut self) -> Rule {
@@ -138,14 +175,33 @@ impl<'a> Parser<'a> {
 
     fn parse_declarations(&mut self) -> Vec<Declaration> {
         let mut declarations = Vec::new();
-        self.consume_if('{');
+        if !self.consume_if('{') {
+            while let Some(ch) = self.next_char() {
+                self.pos += ch.len_utf8();
+                if ch == '{' {
+                    break;
+                }
+                if ch == '}' {
+                    return declarations;
+                }
+            }
+        }
         loop {
             self.consume_whitespace();
             if self.eof() || self.next_char() == Some('}') {
                 self.consume_if('}');
                 break;
             }
-            declarations.push(self.parse_declaration());
+            let before = self.pos;
+            let decl = self.parse_declaration();
+            if !decl.name.is_empty() {
+                declarations.push(decl);
+            }
+            if self.pos == before {
+                if let Some(ch) = self.next_char() {
+                    self.pos += ch.len_utf8();
+                }
+            }
         }
         declarations
     }

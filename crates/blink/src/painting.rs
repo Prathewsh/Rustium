@@ -54,6 +54,9 @@ impl Canvas {
                     let mut cursor_x = rect.x.max(0.0);
                     let baseline_y = rect.y.max(0.0) + px_size;
                     for ch in text.chars() {
+                        if !ch.is_ascii() && font.lookup_glyph_index(ch) == 0 {
+                            continue;
+                        }
                         let (metrics, bitmap) = font.rasterize(ch, px_size);
                         let gx = (cursor_x + metrics.xmin as f32) as isize;
                         let gy = (baseline_y - metrics.height as f32 - metrics.ymin as f32) as isize;
@@ -156,7 +159,17 @@ impl Canvas {
 
 pub fn build_display_list(layout_root: &LayoutBox<'_>) -> DisplayList {
     let mut list = Vec::new();
-    render_layout_box(&mut list, layout_root);
+    let mut fetcher = |src: &str| std::fs::read(src).ok();
+    render_layout_box(&mut list, layout_root, &mut fetcher, false);
+    list
+}
+
+pub fn build_display_list_with_fetcher<F>(layout_root: &LayoutBox<'_>, mut fetcher: F) -> DisplayList
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let mut list = Vec::new();
+    render_layout_box(&mut list, layout_root, &mut fetcher, false);
     list
 }
 
@@ -169,17 +182,33 @@ pub fn paint(layout_root: &LayoutBox<'_>, bounds: Rect) -> Canvas {
     canvas
 }
 
-fn render_layout_box(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
+fn render_layout_box<F>(
+    list: &mut DisplayList,
+    layout_box: &LayoutBox<'_>,
+    fetcher: &mut F,
+    in_link: bool,
+) where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let is_link = in_link
+        || matches!(
+            layout_box.box_type,
+            BoxType::BlockNode(s) | BoxType::InlineNode(s)
+                if s.node.as_element().map(|e| e.tag_name == "a").unwrap_or(false)
+        );
     render_background(list, layout_box);
     render_borders(list, layout_box);
-    render_image(list, layout_box);
-    render_text(list, layout_box);
+    render_image(list, layout_box, fetcher);
+    render_text(list, layout_box, is_link);
     for child in &layout_box.children {
-        render_layout_box(list, child);
+        render_layout_box(list, child, fetcher, is_link);
     }
 }
 
-fn render_image(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
+fn render_image<F>(list: &mut DisplayList, layout_box: &LayoutBox<'_>, fetcher: &mut F)
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
     let style = match layout_box.box_type {
         BoxType::BlockNode(s) | BoxType::InlineNode(s) => s,
         BoxType::AnonymousBlock => return,
@@ -193,7 +222,7 @@ fn render_image(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
     let Some(src) = el.attr("src") else {
         return;
     };
-    if let Ok(bytes) = std::fs::read(src) {
+    if let Some(bytes) = fetcher(src) {
         if let Ok(decoded) = image::decode(&bytes) {
             list.push(DisplayCommand::DrawImage(
                 decoded,
@@ -203,41 +232,34 @@ fn render_image(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
     }
 }
 
-fn render_text(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
-    let color = get_color(layout_box, "color").unwrap_or(Color {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 255,
-    });
-    match layout_box.box_type {
-        BoxType::InlineNode(style) => {
-            if let NodeData::Text(ref text) = style.node.data {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    list.push(DisplayCommand::DrawText(
-                        trimmed.to_string(),
-                        color,
-                        layout_box.dimensions.content,
-                    ));
-                }
+fn render_text(list: &mut DisplayList, layout_box: &LayoutBox<'_>, in_link: bool) {
+    let default_color = if in_link {
+        Color {
+            r: 26,
+            g: 115,
+            b: 232,
+            a: 255,
+        }
+    } else {
+        Color {
+            r: 32,
+            g: 33,
+            b: 36,
+            a: 255,
+        }
+    };
+    let color = get_color(layout_box, "color").unwrap_or(default_color);
+    if let BoxType::InlineNode(style) = layout_box.box_type {
+        if let NodeData::Text(ref text) = style.node.data {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                list.push(DisplayCommand::DrawText(
+                    trimmed.to_string(),
+                    color,
+                    layout_box.dimensions.content,
+                ));
             }
         }
-        BoxType::BlockNode(style) => {
-            for child in &style.node.children {
-                if let NodeData::Text(ref text) = child.data {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        list.push(DisplayCommand::DrawText(
-                            trimmed.to_string(),
-                            color,
-                            layout_box.dimensions.content,
-                        ));
-                    }
-                }
-            }
-        }
-        BoxType::AnonymousBlock => {}
     }
 }
 
