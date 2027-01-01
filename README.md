@@ -1,5 +1,7 @@
 # rustium
 
+![Rustium browser screenshot](docs/screenshot.png)
+
 Experimental browser engine written in Rust, structured after [Chromium's](https://github.com/chromium/chromium) architecture.
 
 ## Architecture

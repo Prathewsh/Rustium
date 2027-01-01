@@ -37,6 +37,9 @@ pub enum Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     Px,
+    Em,
+    Rem,
+    Percent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +226,13 @@ impl<'a> Parser<'a> {
             Some('#') => self.parse_color(),
             _ => {
                 let ident = self.parse_identifier();
+                if (ident.eq_ignore_ascii_case("rgb") || ident.eq_ignore_ascii_case("rgba"))
+                    && self.next_char() == Some('(')
+                {
+                    if let Some(color) = self.parse_rgb_fn() {
+                        return Value::Color(color);
+                    }
+                }
                 if let Some(color) = named_color(&ident) {
                     Value::Color(color)
                 } else {
@@ -232,13 +242,50 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_rgb_fn(&mut self) -> Option<Color> {
+        self.consume_if('(');
+        let mut nums = Vec::new();
+        while !self.eof() && self.next_char() != Some(')') {
+            self.consume_whitespace();
+            let num_str = self.consume_while(|c| c.is_ascii_digit() || c == '.');
+            if let Ok(v) = num_str.parse::<f32>() {
+                nums.push(v);
+            }
+            self.consume_whitespace();
+            if self.next_char() == Some(',') || self.next_char() == Some('/') {
+                self.pos += 1;
+            } else if num_str.is_empty() {
+                break;
+            }
+        }
+        self.consume_if(')');
+        if nums.len() >= 3 {
+            let r = nums[0].round().clamp(0.0, 255.0) as u8;
+            let g = nums[1].round().clamp(0.0, 255.0) as u8;
+            let b = nums[2].round().clamp(0.0, 255.0) as u8;
+            let a = if nums.len() >= 4 {
+                (nums[3].clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                255
+            };
+            Some(Color { r, g, b, a })
+        } else {
+            None
+        }
+    }
+
     fn parse_length(&mut self) -> Value {
         let num_str = self.consume_while(|c| c.is_ascii_digit() || c == '.');
         let num = num_str.parse::<f32>().unwrap_or(0.0);
-        let unit_str = self.parse_identifier().to_ascii_lowercase();
-        let unit = match unit_str.as_str() {
-            "px" | "" => Unit::Px,
-            _ => Unit::Px,
+        let unit = if self.consume_if('%') {
+            Unit::Percent
+        } else {
+            let unit_str = self.parse_identifier().to_ascii_lowercase();
+            match unit_str.as_str() {
+                "em" => Unit::Em,
+                "rem" => Unit::Rem,
+                _ => Unit::Px,
+            }
         };
         Value::Length(num, unit)
     }
@@ -381,5 +428,21 @@ mod tests {
                 a: 255
             })
         );
+    }
+
+    #[test]
+    fn parses_rgb_and_relative_units() {
+        let decls = parse_inline_declarations("color: rgba(10, 20, 30, 0.5); margin: 2em; width: 50%;");
+        assert_eq!(
+            decls[0].value,
+            Value::Color(Color {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 128
+            })
+        );
+        assert_eq!(decls[1].value, Value::Length(2.0, Unit::Em));
+        assert_eq!(decls[2].value, Value::Length(50.0, Unit::Percent));
     }
 }

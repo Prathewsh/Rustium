@@ -367,6 +367,8 @@ fn lookup(style: &StyledNode<'_>, keys: &[&str], default: &Value) -> Value {
 fn to_px(value: &Value) -> f32 {
     match value {
         Value::Length(f, Unit::Px) => *f,
+        Value::Length(f, Unit::Em | Unit::Rem) => *f * 16.0,
+        Value::Length(f, Unit::Percent) => *f,
         _ => 0.0,
     }
 }

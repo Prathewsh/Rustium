@@ -7,6 +7,7 @@ use rustium_base::command_line::CommandLine;
 use rustium_base::logging::{log, Level};
 use rustium_base::Id;
 use rustium_blink::css::Color;
+use rustium_blink::image::{self, DecodedImage};
 use rustium_blink::layout::{collect_links, layout_tree, Dimensions, Rect};
 use rustium_blink::painting::{build_display_list_with_fetcher, Canvas, DisplayCommand};
 use rustium_blink::{css, html, style};
@@ -126,6 +127,8 @@ fn normalize_url(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
+        || trimmed.starts_with("rustium://")
+        || trimmed.starts_with("about:")
         || std::path::Path::new(trimmed).exists()
     {
         trimmed.to_string()
@@ -152,8 +155,16 @@ fn load_source(target: &str) -> Result<String, String> {
 
 const TAB_BAR_HEIGHT: f32 = 34.0;
 const TOOLBAR_HEIGHT: f32 = 38.0;
-const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
-const TAB_WIDTH: f32 = 160.0;
+const BOOKMARKS_HEIGHT: f32 = 28.0;
+const CHROME_HEIGHT: f32 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + BOOKMARKS_HEIGHT;
+const TAB_WIDTH: f32 = 176.0;
+const TAB_START_X: f32 = 42.0;
+
+const BOOKMARKS: &[(&str, &str)] = &[
+    ("GitHub", "https://github.com"),
+    ("Gmail", "https://mail.google.com"),
+    ("Rust", "https://www.rust-lang.org"),
+];
 
 fn render_page(
     base_url: &str,
@@ -234,21 +245,281 @@ fn render_page(
     )
 }
 
-fn render_new_tab(width: f32, height: f32) -> Canvas {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Theme {
+    Dark,
+    MaterialTeal,
+    MaterialBlue,
+    Light,
+}
+
+impl Theme {
+    const ALL: [Theme; 4] = [
+        Theme::Dark,
+        Theme::MaterialTeal,
+        Theme::MaterialBlue,
+        Theme::Light,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "Dark (Default)",
+            Theme::MaterialTeal => "Material Teal",
+            Theme::MaterialBlue => "Material Blue",
+            Theme::Light => "Light",
+        }
+    }
+
+    fn tab_strip_bg(self) -> Color {
+        match self {
+            Theme::Dark => Color { r: 25, g: 26, b: 26, a: 255 },
+            Theme::MaterialTeal => Color { r: 16, g: 31, b: 29, a: 255 },
+            Theme::MaterialBlue => Color { r: 20, g: 27, b: 38, a: 255 },
+            Theme::Light => Color { r: 222, g: 225, b: 230, a: 255 },
+        }
+    }
+
+    fn toolbar_bg(self) -> Color {
+        match self {
+            Theme::Dark => Color { r: 33, g: 34, b: 35, a: 255 },
+            Theme::MaterialTeal => Color { r: 25, g: 45, b: 41, a: 255 },
+            Theme::MaterialBlue => Color { r: 30, g: 40, b: 56, a: 255 },
+            Theme::Light => Color { r: 255, g: 255, b: 255, a: 255 },
+        }
+    }
+
+    fn hover_bg(self) -> Color {
+        match self {
+            Theme::Dark => Color { r: 48, g: 49, b: 52, a: 255 },
+            Theme::MaterialTeal => Color { r: 40, g: 68, b: 62, a: 255 },
+            Theme::MaterialBlue => Color { r: 44, g: 58, b: 78, a: 255 },
+            Theme::Light => Color { r: 232, g: 234, b: 237, a: 255 },
+        }
+    }
+
+    fn text_primary(self) -> Color {
+        match self {
+            Theme::Light => Color { r: 32, g: 33, b: 36, a: 255 },
+            _ => Color { r: 232, g: 234, b: 237, a: 255 },
+        }
+    }
+
+    fn text_muted(self) -> Color {
+        match self {
+            Theme::Light => Color { r: 95, g: 99, b: 104, a: 255 },
+            _ => Color { r: 154, g: 160, b: 166, a: 255 },
+        }
+    }
+
+    fn accent(self) -> Color {
+        match self {
+            Theme::Dark => Color { r: 138, g: 180, b: 248, a: 255 },
+            Theme::MaterialTeal => Color { r: 120, g: 213, b: 200, a: 255 },
+            Theme::MaterialBlue => Color { r: 138, g: 180, b: 248, a: 255 },
+            Theme::Light => Color { r: 26, g: 115, b: 232, a: 255 },
+        }
+    }
+
+    fn icon_hex(self) -> &'static str {
+        match self {
+            Theme::Light => "#202124",
+            _ => "#e8eaed",
+        }
+    }
+}
+
+fn render_internal_page(
+    url: &str,
+    width: f32,
+    height: f32,
+    theme: Theme,
+    history: &[String],
+) -> Canvas {
     let w = width as usize;
     let h = height as usize;
     let mut canvas = Canvas::new(w, h);
-    let bg = Color {
-        r: 25,
-        g: 26,
-        b: 26,
-        a: 255,
+    let bg = theme.tab_strip_bg();
+    let card_bg = theme.toolbar_bg();
+    let border = theme.hover_bg();
+    let fg = theme.text_primary();
+    let muted = theme.text_muted();
+    let accent = theme.accent();
+
+    canvas.paint_item(&DisplayCommand::SolidColor(
+        bg,
+        Rect {
+            x: 0.0,
+            y: CHROME_HEIGHT,
+            width,
+            height: (height - CHROME_HEIGHT).max(0.0),
+        },
+    ));
+
+    let sidebar_w = 190.0_f32;
+    canvas.paint_item(&DisplayCommand::SolidColor(
+        border,
+        Rect {
+            x: sidebar_w,
+            y: CHROME_HEIGHT,
+            width: 1.0,
+            height: (height - CHROME_HEIGHT).max(0.0),
+        },
+    ));
+
+    let title = match url {
+        "rustium://history" => "History",
+        "rustium://about" => "About Rustium",
+        _ => "Settings",
     };
-    let fg = Color {
-        r: 33,
-        g: 34,
-        b: 35,
-        a: 255,
+    canvas.paint_item(&DisplayCommand::DrawText(
+        title.to_string(),
+        fg,
+        Rect { x: 24.0, y: CHROME_HEIGHT + 22.0, width: 150.0, height: 20.0 },
+    ));
+
+    let sidebar_items = [
+        ("Appearance", url == "rustium://settings"),
+        ("History", url == "rustium://history"),
+        ("About Rustium", url == "rustium://about"),
+    ];
+    for (i, (label, active)) in sidebar_items.iter().enumerate() {
+        let sy = CHROME_HEIGHT + 58.0 + i as f32 * 34.0;
+        if *active {
+            fill_rounded_rect(
+                &mut canvas,
+                Rect { x: 12.0, y: sy, width: sidebar_w - 24.0, height: 28.0 },
+                14.0,
+                border,
+            );
+        }
+        canvas.paint_item(&DisplayCommand::DrawText(
+            (*label).to_string(),
+            if *active { accent } else { fg },
+            Rect { x: 26.0, y: sy + 7.0, width: 140.0, height: 16.0 },
+        ));
+    }
+
+    let card_x = sidebar_w + 36.0;
+    let card_y = CHROME_HEIGHT + 56.0;
+    let card_w = (width - card_x - 36.0).max(240.0);
+
+    match url {
+        "rustium://history" => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "Browsing history".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let rows = history.len().max(1).min(10);
+            let card_h = rows as f32 * 36.0 + 16.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            if history.is_empty() {
+                canvas.paint_item(&DisplayCommand::DrawText(
+                    "No visited pages yet".to_string(),
+                    muted,
+                    Rect { x: card_x + 16.0, y: card_y + 16.0, width: card_w - 32.0, height: 16.0 },
+                ));
+            } else {
+                for (i, item) in history.iter().rev().take(10).enumerate() {
+                    let ry = card_y + 10.0 + i as f32 * 36.0;
+                    canvas.paint_item(&DisplayCommand::DrawText(
+                        item.clone(),
+                        fg,
+                        Rect { x: card_x + 16.0, y: ry + 8.0, width: card_w - 32.0, height: 16.0 },
+                    ));
+                    if i + 1 < rows {
+                        canvas.paint_item(&DisplayCommand::SolidColor(
+                            border,
+                            Rect { x: card_x + 16.0, y: ry + 34.0, width: card_w - 32.0, height: 1.0 },
+                        ));
+                    }
+                }
+            }
+        }
+        "rustium://about" => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "About Rustium".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let card_h = 124.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            for (i, line) in [
+                "Rustium 0.1.0 (Rust browser engine)",
+                "Renderer: blink + v8 + cc (sandboxed child mode)",
+                "Graphics: winit + wgpu + fontdue + image + resvg",
+                "Network: HTTP/1.1 + reqwest/rustls HTTPS & HTTP/2",
+            ]
+            .iter()
+            .enumerate()
+            {
+                canvas.paint_item(&DisplayCommand::DrawText(
+                    (*line).to_string(),
+                    if i == 0 { fg } else { muted },
+                    Rect { x: card_x + 16.0, y: card_y + 18.0 + i as f32 * 26.0, width: card_w - 32.0, height: 16.0 },
+                ));
+            }
+        }
+        _ => {
+            canvas.paint_item(&DisplayCommand::DrawText(
+                "Appearance".to_string(),
+                fg,
+                Rect { x: card_x, y: CHROME_HEIGHT + 24.0, width: card_w, height: 20.0 },
+            ));
+            let card_h = Theme::ALL.len() as f32 * 40.0 + 8.0;
+            fill_rounded_rect(&mut canvas, Rect { x: card_x, y: card_y, width: card_w, height: card_h }, 10.0, border);
+            fill_rounded_rect(&mut canvas, Rect { x: card_x + 1.0, y: card_y + 1.0, width: card_w - 2.0, height: card_h - 2.0 }, 9.0, card_bg);
+            for (i, t) in Theme::ALL.iter().enumerate() {
+                let ry = card_y + 4.0 + i as f32 * 40.0;
+                if *t == theme {
+                    fill_rounded_rect(
+                        &mut canvas,
+                        Rect { x: card_x + 16.0, y: ry + 15.0, width: 10.0, height: 10.0 },
+                        5.0,
+                        accent,
+                    );
+                } else {
+                    fill_rounded_rect(
+                        &mut canvas,
+                        Rect { x: card_x + 16.0, y: ry + 15.0, width: 10.0, height: 10.0 },
+                        5.0,
+                        border,
+                    );
+                }
+                canvas.paint_item(&DisplayCommand::DrawText(
+                    t.label().to_string(),
+                    fg,
+                    Rect { x: card_x + 36.0, y: ry + 12.0, width: card_w - 52.0, height: 16.0 },
+                ));
+                if i + 1 < Theme::ALL.len() {
+                    canvas.paint_item(&DisplayCommand::SolidColor(
+                        border,
+                        Rect { x: card_x + 16.0, y: ry + 39.0, width: card_w - 32.0, height: 1.0 },
+                    ));
+                }
+            }
+        }
+    }
+
+    canvas
+}
+
+fn render_new_tab(width: f32, height: f32) -> Canvas {
+    render_new_tab_themed(width, height, Theme::Dark)
+}
+
+fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
+    let w = width as usize;
+    let h = height as usize;
+    let mut canvas = Canvas::new(w, h);
+    let bg = theme.tab_strip_bg();
+    let fg = match theme {
+        Theme::Dark => Color { r: 95, g: 99, b: 104, a: 255 },
+        Theme::MaterialTeal => Color { r: 120, g: 213, b: 200, a: 255 },
+        Theme::MaterialBlue => Color { r: 138, g: 180, b: 248, a: 255 },
+        Theme::Light => Color { r: 189, g: 193, b: 198, a: 255 },
     };
     canvas.paint_item(&DisplayCommand::SolidColor(
         bg,
@@ -403,6 +674,76 @@ fn fill_top_rounded_rect(canvas: &mut Canvas, rect: Rect, radius: f32, color: Co
     }
 }
 
+fn fetch_favicon(base_url: &str, html_source: &str) -> Option<DecodedImage> {
+    let base = Gurl::parse(base_url);
+    if !base.is_valid() || !(base.scheme() == "http" || base.scheme() == "https") {
+        return None;
+    }
+    let dom = html::parse(html_source);
+    let mut candidate = None;
+    for link in dom.find_by_tag("link") {
+        if let Some(el) = link.as_element() {
+            let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
+            if rel.contains("icon") {
+                if let Some(href) = el.attr("href") {
+                    candidate = Some(if href.starts_with("http://") || href.starts_with("https://") {
+                        href.to_string()
+                    } else {
+                        base.resolve(href).spec().to_string()
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let url = candidate.unwrap_or_else(|| base.resolve("/favicon.ico").spec().to_string());
+    let bytes = if url.starts_with("https://") {
+        fetch_https(&url).ok().map(|r| r.body)?
+    } else {
+        fetch_http(&HttpRequest::get(Gurl::parse(&url))).ok().map(|r| r.body)?
+    };
+    image::decode(&bytes).ok()
+}
+
+fn blit_image_scaled(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, target: usize) {
+    if img.width == 0 || img.height == 0 {
+        return;
+    }
+    let bx = x as usize;
+    let by = y as usize;
+    for dy in 0..target {
+        let py = by + dy;
+        if py >= canvas.height {
+            break;
+        }
+        let sy = (dy * img.height) / target;
+        for dx in 0..target {
+            let px = bx + dx;
+            if px >= canvas.width {
+                break;
+            }
+            let sx = (dx * img.width) / target;
+            let src = img.pixels[sy * img.width + sx];
+            let alpha = src.a as f32 / 255.0;
+            if alpha > 0.0 {
+                let idx = py * canvas.width + px;
+                let dst = canvas.pixels[idx];
+                let blend = |fg: u8, bg: u8| -> u8 {
+                    (fg as f32 * alpha + bg as f32 * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                canvas.pixels[idx] = Color {
+                    r: blend(src.r, dst.r),
+                    g: blend(src.g, dst.g),
+                    b: blend(src.b, dst.b),
+                    a: 255,
+                };
+            }
+        }
+    }
+}
+
 fn blit_svg(canvas: &mut Canvas, x: f32, y: f32, svg: &[u8]) {
     if let Ok(img) = rustium_blink::image::decode_svg(svg) {
         canvas.paint_item(&DisplayCommand::DrawImage(
@@ -430,35 +771,44 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
     let hover_x = (app.cursor_pos.0 / scale) as f32;
     let hover_y = (app.cursor_pos.1 / scale) as f32;
 
-    let tab_strip_bg = Color { r: 222, g: 225, b: 230, a: 255 };
-    let active_tab_bg = Color { r: 255, g: 255, b: 255, a: 255 };
-    let inactive_tab_bg = Color { r: 211, g: 214, b: 220, a: 255 };
-    let hover_bg = Color { r: 232, g: 234, b: 237, a: 255 };
-    let tab_hover_bg = Color { r: 238, g: 240, b: 243, a: 255 };
-    let toolbar_bg = Color { r: 255, g: 255, b: 255, a: 255 };
-    let omnibox_bg = if app.address_focused {
-        Color { r: 255, g: 255, b: 255, a: 255 }
-    } else {
-        Color { r: 241, g: 243, b: 244, a: 255 }
-    };
+    let theme = app.theme;
+    let tab_strip_bg = theme.tab_strip_bg();
+    let active_tab_bg = theme.toolbar_bg();
+    let inactive_tab_bg = theme.tab_strip_bg();
+    let hover_bg = theme.hover_bg();
+    let tab_hover_bg = theme.hover_bg();
+    let toolbar_bg = theme.toolbar_bg();
+    let omnibox_bg = theme.tab_strip_bg();
     let omnibox_border = if app.address_focused {
-        Color { r: 66, g: 133, b: 244, a: 255 }
+        theme.accent()
     } else {
-        Color { r: 218, g: 220, b: 224, a: 255 }
+        theme.hover_bg()
     };
-    let divider = Color { r: 218, g: 220, b: 224, a: 255 };
-    let text_dark = Color { r: 32, g: 33, b: 36, a: 255 };
-    let text_muted = Color { r: 95, g: 99, b: 104, a: 255 };
-    let https_green = Color { r: 24, g: 128, b: 56, a: 255 };
-    let accent_blue = Color { r: 66, g: 133, b: 244, a: 255 };
+    let divider = theme.hover_bg();
+    let text_dark = theme.text_primary();
+    let text_muted = theme.text_muted();
+    let https_green = Color { r: 129, g: 201, b: 149, a: 255 };
+    let accent_blue = theme.accent();
 
     bar.paint_item(&DisplayCommand::SolidColor(
         tab_strip_bg,
         Rect { x: 0.0, y: 0.0, width: app.width, height: TAB_BAR_HEIGHT },
     ));
 
+    let tab_search_x = 10.0;
+    let tab_search_hovered =
+        hover_y < TAB_BAR_HEIGHT && (tab_search_x..=tab_search_x + 24.0).contains(&hover_x);
+    fill_rounded_rect(
+        &mut bar,
+        Rect { x: tab_search_x, y: 6.0, width: 24.0, height: 22.0 },
+        11.0,
+        if tab_search_hovered { hover_bg } else { active_tab_bg },
+    );
+    let chevron_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>"##;
+    blit_svg(&mut bar, tab_search_x + 4.0, 9.0, chevron_svg);
+
     for (i, tab) in app.tabs.iter().enumerate() {
-        let tx = 8.0 + i as f32 * (TAB_WIDTH + 4.0);
+        let tx = TAB_START_X + i as f32 * (TAB_WIDTH + 4.0);
         let is_hovered = hover_y < TAB_BAR_HEIGHT && hover_x >= tx && hover_x <= tx + TAB_WIDTH;
         let bg = if i == app.active_tab {
             active_tab_bg
@@ -475,87 +825,90 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
             bg,
         );
 
-        let dot_color = if tab.url.starts_with("https://") {
-            accent_blue
+        if let Some(ref fav) = tab.favicon {
+            blit_image_scaled(&mut bar, fav, tx + 10.0, 13.0, 14);
         } else {
-            text_muted
-        };
-        fill_rounded_rect(
-            &mut bar,
-            Rect { x: tx + 10.0, y: 16.0, width: 8.0, height: 8.0 },
-            4.0,
-            dot_color,
-        );
+            let dot_color = if tab.url.starts_with("https://") {
+                accent_blue
+            } else {
+                text_muted
+            };
+            fill_rounded_rect(
+                &mut bar,
+                Rect { x: tx + 11.0, y: 16.0, width: 8.0, height: 8.0 },
+                4.0,
+                dot_color,
+            );
+        }
 
-        let label: String = if tab.url == "about:newtab" || tab.url == "about:blank" {
-            "New Tab".to_string()
-        } else {
-            tab.url
+        let label: String = match tab.url.as_str() {
+            "about:newtab" | "about:blank" => "New Tab".to_string(),
+            "rustium://settings" => "Settings".to_string(),
+            "rustium://history" => "History".to_string(),
+            "rustium://about" => "About Rustium".to_string(),
+            u => u
                 .trim_start_matches("https://")
                 .trim_start_matches("http://")
                 .chars()
                 .take(15)
-                .collect()
+                .collect(),
         };
         bar.paint_item(&DisplayCommand::DrawText(
             label,
             fg,
-            Rect { x: tx + 24.0, y: 12.0, width: TAB_WIDTH - 46.0, height: 16.0 },
+            Rect { x: tx + 28.0, y: 12.0, width: TAB_WIDTH - 52.0, height: 16.0 },
         ));
 
-        if app.tabs.len() > 1 {
-            let cx = tx + TAB_WIDTH - 20.0;
-            if is_hovered && hover_x >= cx - 2.0 && hover_x <= cx + 14.0 {
-                fill_rounded_rect(
-                    &mut bar,
-                    Rect { x: cx - 3.0, y: 12.0, width: 16.0, height: 16.0 },
-                    8.0,
-                    hover_bg,
-                );
-            }
-            bar.paint_item(&DisplayCommand::DrawText(
-                "x".to_string(),
-                text_muted,
-                Rect { x: cx + 2.0, y: 11.0, width: 12.0, height: 14.0 },
-            ));
+        let cx = tx + TAB_WIDTH - 22.0;
+        if is_hovered && hover_x >= cx - 2.0 && hover_x <= cx + 16.0 {
+            fill_rounded_rect(
+                &mut bar,
+                Rect { x: cx - 3.0, y: 11.0, width: 18.0, height: 18.0 },
+                9.0,
+                hover_bg,
+            );
         }
+        let close_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>"##;
+        blit_svg(&mut bar, cx - 2.0, 12.0, close_svg);
     }
 
-    let plus_x = 8.0 + app.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
-    let plus_hovered = hover_y < TAB_BAR_HEIGHT && hover_x >= plus_x && hover_x <= plus_x + 22.0;
-    fill_rounded_rect(
-        &mut bar,
-        Rect { x: plus_x, y: 8.0, width: 22.0, height: 22.0 },
-        11.0,
-        if plus_hovered { hover_bg } else { inactive_tab_bg },
-    );
-    bar.paint_item(&DisplayCommand::DrawText(
-        "+".to_string(),
-        text_dark,
-        Rect { x: plus_x + 7.0, y: 11.0, width: 14.0, height: 16.0 },
-    ));
+    let plus_x = TAB_START_X + app.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
+    let plus_hovered = hover_y < TAB_BAR_HEIGHT && hover_x >= plus_x && hover_x <= plus_x + 24.0;
+    if plus_hovered {
+        fill_rounded_rect(
+            &mut bar,
+            Rect { x: plus_x, y: 8.0, width: 22.0, height: 22.0 },
+            11.0,
+            hover_bg,
+        );
+    }
+    let plus_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#e8eaed"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>"##;
+    blit_svg(&mut bar, plus_x + 3.0, 11.0, plus_svg);
 
     bar.paint_item(&DisplayCommand::SolidColor(
         toolbar_bg,
-        Rect { x: 0.0, y: TAB_BAR_HEIGHT, width: app.width, height: TOOLBAR_HEIGHT },
+        Rect { x: 0.0, y: TAB_BAR_HEIGHT, width: app.width, height: TOOLBAR_HEIGHT + BOOKMARKS_HEIGHT },
     ));
 
     let active = &app.tabs[app.active_tab];
-    let back_hex = if active.can_go_back() { "#202124" } else { "#9aa0a6" };
-    let fwd_hex = if active.can_go_forward() { "#202124" } else { "#9aa0a6" };
+    let enabled_hex = theme.icon_hex();
+    let back_hex = if active.can_go_back() { enabled_hex } else { "#5f6368" };
+    let fwd_hex = if active.can_go_forward() { enabled_hex } else { "#5f6368" };
 
     let back_svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{back_hex}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{back_hex}"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>"##
     );
     let fwd_svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{fwd_hex}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5l7 7-7 7"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{fwd_hex}"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg>"##
     );
-    let reload_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#202124" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>"##;
+    let reload_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{enabled_hex}"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>"##
+    );
 
     for (bx, svg) in [
         (10.0, back_svg.as_bytes()),
         (36.0, fwd_svg.as_bytes()),
-        (62.0, reload_svg.as_slice()),
+        (62.0, reload_svg.as_bytes()),
     ] {
         if (TAB_BAR_HEIGHT..CHROME_HEIGHT).contains(&hover_y) && hover_x >= bx && hover_x <= bx + 24.0 {
             fill_rounded_rect(
@@ -570,7 +923,7 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
 
     let ox = 96.0;
     let oy = TAB_BAR_HEIGHT + 5.0;
-    let ow = (app.width - ox - 16.0).max(80.0);
+    let ow = (app.width - ox - 74.0).max(80.0);
     let oh = TOOLBAR_HEIGHT - 10.0;
 
     fill_rounded_rect(
@@ -586,24 +939,59 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         omnibox_bg,
     );
 
-    let sec_color = if app.address_bar.starts_with("https://") {
-        https_green
+    let is_empty = app.address_bar.is_empty();
+    let is_https = !is_empty
+        && (app.address_bar.starts_with("https://")
+            || app.tabs[app.active_tab].url.starts_with("https://"));
+    let lock_hex = if is_https { "#81c995" } else { "#9aa0a6" };
+    let lock_svg = if is_empty {
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>"##.to_string()
+    } else if is_https {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="{lock_hex}"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg>"##
+        )
     } else {
-        text_muted
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="{lock_hex}"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5-2.28 0-4.27 1.54-4.84 3.75-.14.54.18 1.08.72 1.22.53.14 1.08-.18 1.22-.72C9.44 3.93 10.63 3 12 3c1.65 0 3 1.35 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg>"##
+        )
     };
+    blit_svg(&mut bar, ox + 10.0, oy + 7.0, lock_svg.as_bytes());
+    let _ = https_green;
+
+    let avatar_x = app.width - 62.0;
     fill_rounded_rect(
         &mut bar,
-        Rect { x: ox + 11.0, y: oy + 10.0, width: 8.0, height: 8.0 },
-        4.0,
-        sec_color,
+        Rect { x: avatar_x, y: TAB_BAR_HEIGHT + 9.0, width: 20.0, height: 20.0 },
+        10.0,
+        Color { r: 60, g: 64, b: 67, a: 255 },
     );
+    bar.paint_item(&DisplayCommand::DrawText(
+        "R".to_string(),
+        text_dark,
+        Rect { x: avatar_x + 5.5, y: TAB_BAR_HEIGHT + 12.0, width: 12.0, height: 14.0 },
+    ));
 
-    let text_x = ox + 26.0;
+    let menu_x = app.width - 34.0;
+    if (TAB_BAR_HEIGHT..TAB_BAR_HEIGHT + TOOLBAR_HEIGHT).contains(&hover_y)
+        && hover_x >= menu_x
+        && hover_x <= menu_x + 24.0
+    {
+        fill_rounded_rect(
+            &mut bar,
+            Rect { x: menu_x, y: TAB_BAR_HEIGHT + 7.0, width: 24.0, height: 24.0 },
+            12.0,
+            hover_bg,
+        );
+    }
+    let dots_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="#e8eaed"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>"##;
+    blit_svg(&mut bar, menu_x + 4.0, TAB_BAR_HEIGHT + 11.0, dots_svg);
+
+    let text_x = ox + 30.0;
 
     if let Some((sel_start, sel_end)) = app.selection_range() {
         let sx0 = text_x + measure_prefix(&app.address_bar, sel_start);
         let sx1 = text_x + measure_prefix(&app.address_bar, sel_end);
-        let sel_bg = Color { r: 210, g: 227, b: 252, a: 255 };
+        let sel_bg = Color { r: 58, g: 82, b: 122, a: 255 };
         fill_rounded_rect(
             &mut bar,
             Rect {
@@ -617,11 +1005,19 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         );
     }
 
-    bar.paint_item(&DisplayCommand::DrawText(
-        app.address_bar.clone(),
-        text_dark,
-        Rect { x: text_x, y: oy + 6.0, width: ow - 36.0, height: 16.0 },
-    ));
+    if is_empty {
+        bar.paint_item(&DisplayCommand::DrawText(
+            "Search or type a URL".to_string(),
+            text_muted,
+            Rect { x: text_x, y: oy + 6.0, width: ow - 36.0, height: 16.0 },
+        ));
+    } else {
+        bar.paint_item(&DisplayCommand::DrawText(
+            app.address_bar.clone(),
+            text_dark,
+            Rect { x: text_x, y: oy + 6.0, width: ow - 36.0, height: 16.0 },
+        ));
+    }
 
     if app.address_focused && app.cursor_visible {
         let cx = (text_x + measure_prefix(&app.address_bar, app.cursor_idx))
@@ -629,6 +1025,31 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
         bar.paint_item(&DisplayCommand::SolidColor(
             text_dark,
             Rect { x: cx, y: oy + 6.0, width: 1.5, height: oh - 12.0 },
+        ));
+    }
+
+    let bm_y = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+    let apps_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#9aa0a6"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>"##;
+    blit_svg(&mut bar, 12.0, bm_y + 6.0, apps_svg);
+    bar.paint_item(&DisplayCommand::SolidColor(
+        divider,
+        Rect { x: 34.0, y: bm_y + 6.0, width: 1.0, height: 14.0 },
+    ));
+    for (i, (label, _)) in BOOKMARKS.iter().enumerate() {
+        let bx = 46.0 + i as f32 * 82.0;
+        let hovered = (bm_y..CHROME_HEIGHT).contains(&hover_y) && hover_x >= bx && hover_x <= bx + 74.0;
+        if hovered {
+            fill_rounded_rect(
+                &mut bar,
+                Rect { x: bx - 4.0, y: bm_y + 2.0, width: 76.0, height: 22.0 },
+                11.0,
+                hover_bg,
+            );
+        }
+        bar.paint_item(&DisplayCommand::DrawText(
+            (*label).to_string(),
+            text_dark,
+            Rect { x: bx + 6.0, y: bm_y + 6.0, width: 64.0, height: 14.0 },
         ));
     }
 
@@ -683,6 +1104,7 @@ struct Tab {
     url: String,
     canvas: Canvas,
     links: Vec<(Rect, String)>,
+    favicon: Option<DecodedImage>,
     history: Vec<String>,
     history_idx: usize,
 }
@@ -695,6 +1117,7 @@ impl Tab {
             url,
             canvas,
             links,
+            favicon: None,
         }
     }
 
@@ -706,19 +1129,28 @@ impl Tab {
         self.history_idx + 1 < self.history.len()
     }
 
-    fn push_navigation(&mut self, url: String, canvas: Canvas, links: Vec<(Rect, String)>) {
+    fn push_navigation(
+        &mut self,
+        url: String,
+        canvas: Canvas,
+        links: Vec<(Rect, String)>,
+        favicon: Option<DecodedImage>,
+    ) {
         self.history.truncate(self.history_idx + 1);
         self.history.push(url.clone());
         self.history_idx = self.history.len() - 1;
         self.url = url;
         self.canvas = canvas;
         self.links = links;
+        self.favicon = favicon;
     }
 }
 
 struct BrowserApp {
     tabs: Vec<Tab>,
     active_tab: usize,
+    theme: Theme,
+    settings_open: bool,
     address_bar: String,
     address_focused: bool,
     cursor_idx: usize,
@@ -740,7 +1172,55 @@ struct BrowserApp {
     gpu: Option<GpuState>,
 }
 
+const MENU_ITEMS: &[(&str, &str)] = &[
+    ("New Tab", "about:newtab"),
+    ("History", "rustium://history"),
+    ("Settings", "rustium://settings"),
+    ("About Rustium", "rustium://about"),
+];
+
 impl BrowserApp {
+    fn open_internal_tab(&mut self, url: &str) {
+        let canvas = if url == "about:newtab" {
+            render_new_tab_themed(self.width, self.height, self.theme)
+        } else {
+            let hist = self.tabs[self.active_tab].history.clone();
+            render_internal_page(url, self.width, self.height, self.theme, &hist)
+        };
+        self.tabs.push(Tab::new(url.to_string(), canvas, Vec::new()));
+        self.active_tab = self.tabs.len() - 1;
+        self.address_bar = if url == "about:newtab" {
+            String::new()
+        } else {
+            url.to_string()
+        };
+        self.cursor_idx = self.address_bar.chars().count();
+        self.sel_anchor = None;
+        self.scroll_y = 0.0;
+        self.chrome_dirty = true;
+        if let Some(w) = &self.window {
+            let title = match url {
+                "about:newtab" => "New Tab",
+                "rustium://settings" => "Settings",
+                "rustium://history" => "History",
+                "rustium://about" => "About Rustium",
+                _ => url,
+            };
+            w.set_title(&format!("Rustium — {title}"));
+        }
+    }
+
+    fn refresh_internal_tabs(&mut self) {
+        let hist = self.tabs[self.active_tab].history.clone();
+        for tab in &mut self.tabs {
+            if tab.url == "about:newtab" {
+                tab.canvas = render_new_tab_themed(self.width, self.height, self.theme);
+            } else if tab.url.starts_with("rustium://") {
+                tab.canvas = render_internal_page(&tab.url, self.width, self.height, self.theme, &hist);
+            }
+        }
+    }
+
     fn selection_range(&self) -> Option<(usize, usize)> {
         let len = self.address_bar.chars().count();
         let anchor = self.sel_anchor?.min(len);
@@ -847,7 +1327,7 @@ impl ApplicationHandler for BrowserApp {
                 let logical_x = (position.x / scale) as f32;
                 let logical_y = (position.y / scale) as f32;
                 if self.dragging_omnibox {
-                    self.cursor_idx = hit_test_omnibox(&self.address_bar, logical_x - 122.0);
+                    self.cursor_idx = hit_test_omnibox(&self.address_bar, logical_x - 126.0);
                     self.reset_blink();
                     self.chrome_dirty = true;
                     if let Some(w) = &self.window {
@@ -883,8 +1363,31 @@ impl ApplicationHandler for BrowserApp {
                     .unwrap_or(1.0);
                 let logical_x = (self.cursor_pos.0 / scale) as f32;
                 let logical_y = (self.cursor_pos.1 / scale) as f32;
+                if self.settings_open {
+                    let menu_left = self.width - 178.0;
+                    let menu_top = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+                    let menu_h = MENU_ITEMS.len() as f32 * 30.0 + 12.0;
+                    if logical_x >= menu_left
+                        && logical_x <= menu_left + 168.0
+                        && logical_y >= menu_top
+                        && logical_y <= menu_top + menu_h
+                    {
+                        let row = ((logical_y - menu_top - 6.0) / 30.0) as usize;
+                        if let Some(&(_, dest)) = MENU_ITEMS.get(row) {
+                            self.open_internal_tab(dest);
+                        }
+                        self.settings_open = false;
+                        self.chrome_dirty = true;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    self.settings_open = false;
+                    self.chrome_dirty = true;
+                }
                 if logical_y < TAB_BAR_HEIGHT {
-                    let plus_x = 8.0 + self.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
+                    let plus_x = TAB_START_X + self.tabs.len() as f32 * (TAB_WIDTH + 4.0) + 4.0;
                     if logical_x >= plus_x && logical_x <= plus_x + 24.0 {
                         let blank = render_new_tab(self.width, self.height);
                         self.tabs.push(Tab::new(
@@ -897,10 +1400,10 @@ impl ApplicationHandler for BrowserApp {
                         self.cursor_idx = 0;
                         self.sel_anchor = None;
                         self.scroll_y = 0.0;
-                    } else if logical_x >= 8.0 {
-                        let idx = ((logical_x - 8.0) / (TAB_WIDTH + 4.0)) as usize;
+                    } else if logical_x >= TAB_START_X {
+                        let idx = ((logical_x - TAB_START_X) / (TAB_WIDTH + 4.0)) as usize;
                         if idx < self.tabs.len() {
-                            let tx = 8.0 + idx as f32 * (TAB_WIDTH + 4.0);
+                            let tx = TAB_START_X + idx as f32 * (TAB_WIDTH + 4.0);
                             let close_x = tx + TAB_WIDTH - 22.0;
                             if self.tabs.len() > 1 && logical_x >= close_x && logical_x <= tx + TAB_WIDTH - 4.0 {
                                 self.tabs.remove(idx);
@@ -927,7 +1430,7 @@ impl ApplicationHandler for BrowserApp {
                         }
                     }
                     self.address_focused = false;
-                } else if logical_y < CHROME_HEIGHT {
+                } else if logical_y < TAB_BAR_HEIGHT + TOOLBAR_HEIGHT {
                     if (10.0..=34.0).contains(&logical_x) && self.tabs[self.active_tab].can_go_back() {
                         let next_idx = self.tabs[self.active_tab].history_idx - 1;
                         let url = self.tabs[self.active_tab].history[next_idx].clone();
@@ -981,9 +1484,12 @@ impl ApplicationHandler for BrowserApp {
                         }
                         self.address_focused = false;
                         self.sel_anchor = None;
-                    } else if logical_x >= 96.0 {
+                    } else if logical_x >= self.width - 36.0 {
+                        self.settings_open = !self.settings_open;
+                        self.address_focused = false;
+                    } else if logical_x >= 96.0 && logical_x <= self.width - 74.0 {
                         self.address_focused = true;
-                        let idx = hit_test_omnibox(&self.address_bar, logical_x - 122.0);
+                        let idx = hit_test_omnibox(&self.address_bar, logical_x - 126.0);
                         self.cursor_idx = idx;
                         self.sel_anchor = Some(idx);
                         self.dragging_omnibox = true;
@@ -992,9 +1498,74 @@ impl ApplicationHandler for BrowserApp {
                         self.address_focused = false;
                         self.sel_anchor = None;
                     }
+                } else if logical_y < CHROME_HEIGHT {
+                    self.address_focused = false;
+                    self.sel_anchor = None;
+                    for (i, (_, bm_url)) in BOOKMARKS.iter().enumerate() {
+                        let bx = 46.0 + i as f32 * 82.0;
+                        if logical_x >= bx - 4.0 && logical_x <= bx + 72.0 {
+                            let url = (*bm_url).to_string();
+                            self.address_bar = url.clone();
+                            self.cursor_idx = self.address_bar.chars().count();
+                            self.scroll_y = 0.0;
+                            if let Ok(html_src) = load_source(&url) {
+                                let (canvas, links) = render_page(
+                                    &url,
+                                    &html_src,
+                                    &self.css_source,
+                                    self.width,
+                                    self.height,
+                                );
+                                let fav = fetch_favicon(&url, &html_src);
+                                self.tabs[self.active_tab].push_navigation(
+                                    url.clone(),
+                                    canvas,
+                                    links,
+                                    fav,
+                                );
+                                if let Some(w) = &self.window {
+                                    w.set_title(&format!("Rustium — {url}"));
+                                }
+                            }
+                            break;
+                        }
+                    }
                 } else {
                     self.address_focused = false;
                     self.sel_anchor = None;
+                    let cur_url = self.tabs[self.active_tab].url.clone();
+                    if cur_url.starts_with("rustium://") {
+                        let page_y = logical_y - CHROME_HEIGHT + self.scroll_y;
+                        if logical_x < 190.0 {
+                            let idx = ((page_y - 58.0) / 34.0) as isize;
+                            let dest = match idx {
+                                0 => Some("rustium://settings"),
+                                1 => Some("rustium://history"),
+                                2 => Some("rustium://about"),
+                                _ => None,
+                            };
+                            if let Some(url) = dest {
+                                let hist = self.tabs[self.active_tab].history.clone();
+                                let canvas = render_internal_page(url, self.width, self.height, self.theme, &hist);
+                                self.tabs[self.active_tab].push_navigation(url.to_string(), canvas, Vec::new(), None);
+                                self.address_bar = url.to_string();
+                                self.cursor_idx = self.address_bar.chars().count();
+                                self.chrome_dirty = true;
+                            }
+                        } else if cur_url == "rustium://settings" && logical_x >= 226.0 && page_y >= 60.0 {
+                            let row = ((page_y - 60.0) / 40.0) as usize;
+                            if let Some(&picked) = Theme::ALL.get(row) {
+                                self.theme = picked;
+                                self.refresh_internal_tabs();
+                                self.chrome_dirty = true;
+                            }
+                        }
+                        self.chrome_dirty = true;
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
                     let page_x = logical_x;
                     let page_y = logical_y - CHROME_HEIGHT + self.scroll_y;
                     let hit = self.tabs[self.active_tab]
@@ -1021,10 +1592,12 @@ impl ApplicationHandler for BrowserApp {
                                     self.width,
                                     self.height,
                                 );
+                                let fav = fetch_favicon(&url, &html_src);
                                 self.tabs[self.active_tab].push_navigation(
                                     url.clone(),
                                     canvas,
                                     links,
+                                    fav,
                                 );
                                 if let Some(w) = &self.window {
                                     w.set_title(&format!("Rustium — {url}"));
@@ -1058,10 +1631,33 @@ impl ApplicationHandler for BrowserApp {
                     Key::Named(NamedKey::Enter) if self.address_focused => {
                         self.chrome_dirty = true;
                         let url = normalize_url(&self.address_bar);
-                        self.address_bar = url.clone();
+                        self.address_bar = if url == "about:newtab" {
+                            String::new()
+                        } else {
+                            url.clone()
+                        };
                         self.cursor_idx = self.address_bar.chars().count();
                         self.sel_anchor = None;
                         self.scroll_y = 0.0;
+                        if url == "about:newtab" || url == "about:blank" {
+                            let canvas = render_new_tab_themed(self.width, self.height, self.theme);
+                            self.tabs[self.active_tab].push_navigation(url, canvas, Vec::new(), None);
+                            if let Some(w) = &self.window {
+                                w.set_title("Rustium — New Tab");
+                                w.request_redraw();
+                            }
+                            return;
+                        }
+                        if url.starts_with("rustium://") {
+                            let hist = self.tabs[self.active_tab].history.clone();
+                            let canvas = render_internal_page(&url, self.width, self.height, self.theme, &hist);
+                            self.tabs[self.active_tab].push_navigation(url.clone(), canvas, Vec::new(), None);
+                            if let Some(w) = &self.window {
+                                w.set_title(&format!("Rustium — {url}"));
+                                w.request_redraw();
+                            }
+                            return;
+                        }
                         match load_source(&url) {
                             Ok(html_src) => {
                                 let (canvas, links) = render_page(
@@ -1071,10 +1667,12 @@ impl ApplicationHandler for BrowserApp {
                                     self.width,
                                     self.height,
                                 );
+                                let fav = fetch_favicon(&url, &html_src);
                                 self.tabs[self.active_tab].push_navigation(
                                     url.clone(),
                                     canvas,
                                     links,
+                                    fav,
                                 );
                                 if let Some(w) = &self.window {
                                     w.set_title(&format!("Rustium — {url}"));
@@ -1197,12 +1795,48 @@ impl ApplicationHandler for BrowserApp {
                         let bw = bar_canvas.width;
                         let sx_lut: Vec<usize> = (0..dst_w).map(|x| (x * cw) / dst_w).collect();
 
+                        let mut menu_overlay: Option<(f32, f32, Canvas)> = None;
+                        if self.settings_open {
+                            let mw = 168usize;
+                            let mh = MENU_ITEMS.len() * 30 + 12;
+                            let mut mc = Canvas::new(mw, mh);
+                            mc.paint_item(&DisplayCommand::SolidColor(
+                                self.theme.hover_bg(),
+                                Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 },
+                            ));
+                            fill_rounded_rect(
+                                &mut mc,
+                                Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 },
+                                8.0,
+                                self.theme.toolbar_bg(),
+                            );
+                            for (i, (label, _)) in MENU_ITEMS.iter().enumerate() {
+                                let ry = 6.0 + i as f32 * 30.0;
+                                mc.paint_item(&DisplayCommand::DrawText(
+                                    (*label).to_string(),
+                                    self.theme.text_primary(),
+                                    Rect { x: 16.0, y: ry + 7.0, width: (mw - 24) as f32, height: 16.0 },
+                                ));
+                            }
+                            menu_overlay = Some((self.width - 178.0, TAB_BAR_HEIGHT + TOOLBAR_HEIGHT, mc));
+                        }
+
                         for y in 0..dst_h {
                             let sy = (y * ch) / dst_h;
                             if sy < chrome_h {
                                 let row_off = sy * bw;
                                 for &sx in &sx_lut {
-                                    let px = bar_canvas.pixels[row_off + sx.min(bw - 1)];
+                                    let px = if let Some((mx, my, ref mc)) = menu_overlay {
+                                        let mx = mx as usize;
+                                        let my = my as usize;
+                                        if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
+                                            mc.pixels[(sy - my) * mc.width + (sx - mx)]
+                                        } else {
+                                            bar_canvas.pixels[row_off + sx.min(bw - 1)]
+                                        }
+                                    } else {
+                                        bar_canvas.pixels[row_off + sx.min(bw - 1)]
+                                    };
                                     if bgra {
                                         self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
                                     } else {
@@ -1212,7 +1846,17 @@ impl ApplicationHandler for BrowserApp {
                             } else if sy + scroll < ch {
                                 let row_off = (sy + scroll) * cw;
                                 for &sx in &sx_lut {
-                                    let px = canvas.pixels[row_off + sx];
+                                    let px = if let Some((mx, my, ref mc)) = menu_overlay {
+                                        let mx = mx as usize;
+                                        let my = my as usize;
+                                        if sy >= my && sy < my + mc.height && sx >= mx && sx < mx + mc.width {
+                                            mc.pixels[(sy - my) * mc.width + (sx - mx)]
+                                        } else {
+                                            canvas.pixels[row_off + sx]
+                                        }
+                                    } else {
+                                        canvas.pixels[row_off + sx]
+                                    };
                                     if bgra {
                                         self.upload_buf.extend_from_slice(&[px.b, px.g, px.r, px.a]);
                                     } else {
@@ -1303,6 +1947,8 @@ fn run_gui(
     let initial_len = initial_bar.chars().count();
     let mut app = BrowserApp {
         address_bar: initial_bar,
+        theme: Theme::Dark,
+        settings_open: false,
         address_focused: true,
         cursor_idx: initial_len,
         sel_anchor: None,
