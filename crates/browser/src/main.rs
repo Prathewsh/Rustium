@@ -3,9 +3,13 @@ use std::process::ExitCode;
 
 use rustium_base::command_line::CommandLine;
 use rustium_base::logging::{log, Level};
-use rustium_blink::layout::{layout_tree, Dimensions, Rect};
-use rustium_blink::painting::{paint, Canvas};
+use rustium_base::Id;
+use rustium_blink::layout::{layout_tree, Dimensions};
+use rustium_blink::painting::{build_display_list, Canvas};
 use rustium_blink::{css, html, style};
+use rustium_cc::{Compositor, Layer, LayerTree};
+use rustium_content::browser::RenderProcessHost;
+use rustium_content::common::RendererToBrowser;
 use rustium_net::{fetch_http, HttpRequest};
 use rustium_url::Gurl;
 
@@ -48,51 +52,58 @@ fn main() -> ExitCode {
         .and_then(|s| s.parse().ok())
         .unwrap_or(600.0);
 
-    let dom = html::parse(&html_source);
-    let stylesheet = css::parse(&css_source);
-    let styled = style::style_tree(&dom, &stylesheet);
-
-    let Some(root_styled) = styled
-        .children
-        .iter()
-        .find(|n| matches!(n.display(), style::Display::Block))
-    else {
-        log(Level::Info, "browser", "no block root element found");
-        return ExitCode::SUCCESS;
-    };
-
-    let mut viewport = Dimensions::default();
-    viewport.content.width = width;
-    viewport.content.height = height;
-
-    let layout_root = layout_tree(root_styled, viewport);
-    log(
-        Level::Info,
-        "browser",
-        &format!(
-            "layout root: {}x{} at ({}, {})",
-            layout_root.dimensions.content.width,
-            layout_root.dimensions.content.height,
-            layout_root.dimensions.content.x,
-            layout_root.dimensions.content.y
-        ),
-    );
-
-    if let Some(out_path) = cli.switch_value("out") {
-        let canvas = paint(
-            &layout_root,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
-        );
-        if let Err(e) = write_ppm(out_path, &canvas) {
-            log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
+    let host = RenderProcessHost::spawn();
+    match host.load_html(&html_source, &css_source, width, height) {
+        Ok(RendererToBrowser::FrameCommitted {
+            root_width,
+            root_height,
+            script_results,
+        }) => {
+            log(
+                Level::Info,
+                "browser",
+                &format!(
+                    "frame committed: {root_width}x{root_height}, scripts={script_results:?}"
+                ),
+            );
+        }
+        Ok(RendererToBrowser::Error(err)) => {
+            log(Level::Error, "browser", &format!("renderer error: {err}"));
+            host.shutdown();
             return ExitCode::FAILURE;
         }
-        log(Level::Info, "browser", &format!("wrote {out_path}"));
+        Err(err) => {
+            log(Level::Error, "browser", &format!("ipc error: {err}"));
+            host.shutdown();
+            return ExitCode::FAILURE;
+        }
+    }
+    host.shutdown();
+
+    if let Some(out_path) = cli.switch_value("out") {
+        let dom = html::parse(&html_source);
+        let stylesheet = css::parse(&css_source);
+        let styled = style::style_tree(&dom, &stylesheet);
+        if let Some(root_styled) = styled
+            .children
+            .iter()
+            .find(|n| matches!(n.display(), style::Display::Block))
+        {
+            let mut viewport = Dimensions::default();
+            viewport.content.width = width;
+            viewport.content.height = height;
+            let layout_root = layout_tree(root_styled, viewport);
+            let display_list = build_display_list(&layout_root);
+            let tree = LayerTree {
+                root: Layer::new(Id(1), display_list),
+            };
+            let canvas = Compositor::composite(&tree, width as usize, height as usize);
+            if let Err(e) = write_ppm(out_path, &canvas) {
+                log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
+                return ExitCode::FAILURE;
+            }
+            log(Level::Info, "browser", &format!("wrote {out_path}"));
+        }
     }
 
     ExitCode::SUCCESS

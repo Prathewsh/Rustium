@@ -20,8 +20,29 @@ version = "0.1.0"
 dependencies = [
  "rustium-base",
  "rustium-blink",
+ "rustium-cc",
+ "rustium-content",
  "rustium-net",
  "rustium-url",
+]
+
+[[package]]
+name = "rustium-cc"
+version = "0.1.0"
+dependencies = [
+ "rustium-base",
+ "rustium-blink",
+]
+
+[[package]]
+name = "rustium-content"
+version = "0.1.0"
+dependencies = [
+ "rustium-base",
+ "rustium-blink",
+ "rustium-net",
+ "rustium-url",
+ "rustium-v8",
 ]
 
 [[package]]

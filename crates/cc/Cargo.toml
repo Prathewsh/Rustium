@@ -1,0 +1,8 @@
+[package]
+name = "rustium-cc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustium-base = { path = "../base" }
+rustium-blink = { path = "../blink" }

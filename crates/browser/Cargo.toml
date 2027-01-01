@@ -8,3 +8,5 @@ rustium-base = { path = "../base" }
 rustium-url = { path = "../url" }
 rustium-net = { path = "../net" }
 rustium-blink = { path = "../blink" }
+rustium-cc = { path = "../cc" }
+rustium-content = { path = "../content" }
