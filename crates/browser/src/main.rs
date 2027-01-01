@@ -513,6 +513,12 @@ fn render_internal_page(
     canvas
 }
 
+fn rustium_logo() -> Option<&'static DecodedImage> {
+    static LOGO: std::sync::OnceLock<Option<DecodedImage>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| image::decode(include_bytes!("../../../docs/logo.png")).ok())
+        .as_ref()
+}
+
 fn render_new_tab(width: f32, height: f32) -> Canvas {
     render_new_tab_themed(width, height, Theme::Dark)
 }
@@ -543,15 +549,8 @@ fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
     let logo_size = 56usize;
     let logo_x = (width - logo_size as f32) * 0.5;
     let logo_y = CHROME_HEIGHT + page_h * 0.5 - 78.0;
-    if let Ok(mut logo) = image::decode(include_bytes!("../../../docs/logo.png")) {
-        for px in &mut logo.pixels {
-            if px.a > 0 {
-                px.r = fg.r;
-                px.g = fg.g;
-                px.b = fg.b;
-            }
-        }
-        blit_image_scaled(&mut canvas, &logo, logo_x, logo_y, logo_size);
+    if let Some(logo) = rustium_logo() {
+        blit_image_scaled(&mut canvas, logo, logo_x, logo_y, logo_size);
     }
 
     if let Some(font) = rustium_blink::font::system_font() {
@@ -882,6 +881,14 @@ fn draw_chrome(app: &BrowserApp) -> Canvas {
 
         if let Some(ref fav) = tab.favicon {
             blit_image_scaled(&mut bar, fav, tx + 10.0, 13.0, 14);
+        } else if (tab.url == "about:newtab"
+            || tab.url == "about:blank"
+            || tab.url.starts_with("rustium://"))
+            && rustium_logo().is_some()
+        {
+            if let Some(logo) = rustium_logo() {
+                blit_image_scaled(&mut bar, logo, tx + 10.0, 13.0, 14);
+            }
         } else {
             let dot_color = if tab.url.starts_with("https://") {
                 accent_blue
