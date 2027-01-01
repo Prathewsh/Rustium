@@ -87,6 +87,20 @@ impl Node {
         matches
     }
 
+    pub fn find_by_id(&self, id: &str) -> Option<&Node> {
+        if let NodeData::Element(el) = &self.data {
+            if el.id() == Some(id) {
+                return Some(self);
+            }
+        }
+        for child in &self.children {
+            if let Some(found) = child.find_by_id(id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn collect_by_tag<'a>(&'a self, target: &str, out: &mut Vec<&'a Node>) {
         if let NodeData::Element(el) = &self.data {
             if el.tag_name == target {

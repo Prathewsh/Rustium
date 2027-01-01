@@ -10,3 +10,6 @@ rustium-net = { path = "../net" }
 rustium-blink = { path = "../blink" }
 rustium-cc = { path = "../cc" }
 rustium-content = { path = "../content" }
+winit = "0.30.13"
+softbuffer = "0.4.8"
+wgpu = "31.0.1"

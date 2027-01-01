@@ -70,4 +70,26 @@ mod tests {
         );
         host.shutdown();
     }
+
+    #[test]
+    fn evaluates_dom_binding_in_script() {
+        let host = RenderProcessHost::spawn();
+        let reply = host
+            .load_html(
+                r#"<div id="msg">Hello Rustium</div><script>console.log(document.getElementById("msg").textContent)</script>"#,
+                "div { display: block; }",
+                800.0,
+                600.0,
+            )
+            .unwrap();
+        assert_eq!(
+            reply,
+            RendererToBrowser::FrameCommitted {
+                root_width: 800.0,
+                root_height: 0.0,
+                script_results: vec![r#"String("Hello Rustium")"#.to_string()],
+            }
+        );
+        host.shutdown();
+    }
 }

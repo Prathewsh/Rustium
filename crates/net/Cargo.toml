@@ -4,5 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+reqwest = { version = "0.13.6", features = ["blocking", "rustls", "cookies", "http2"] }
 rustium-base = { path = "../base" }
 rustium-url = { path = "../url" }

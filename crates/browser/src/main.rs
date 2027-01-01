@@ -1,17 +1,24 @@
 use std::fs;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use rustium_base::command_line::CommandLine;
 use rustium_base::logging::{log, Level};
 use rustium_base::Id;
-use rustium_blink::layout::{layout_tree, Dimensions};
-use rustium_blink::painting::{build_display_list, Canvas};
+use rustium_blink::css::Color;
+use rustium_blink::layout::{layout_tree, Dimensions, Rect};
+use rustium_blink::painting::{build_display_list, Canvas, DisplayCommand};
 use rustium_blink::{css, html, style};
 use rustium_cc::{Compositor, Layer, LayerTree};
 use rustium_content::browser::RenderProcessHost;
 use rustium_content::common::RendererToBrowser;
-use rustium_net::{fetch_http, HttpRequest};
+use rustium_net::{fetch_http, fetch_https, HttpRequest};
 use rustium_url::Gurl;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
 
 fn main() -> ExitCode {
     let cli = CommandLine::from_env();
@@ -19,7 +26,7 @@ fn main() -> ExitCode {
         log(
             Level::Error,
             "browser",
-            "usage: rustium-browser [--css=<path>] [--out=<path.ppm>] [--width=<px>] [--height=<px>] <url|file>",
+            "usage: rustium-browser [--gui] [--css=<path>] [--out=<path.ppm>] [--width=<px>] [--height=<px>] <url|file>",
         );
         return ExitCode::FAILURE;
     };
@@ -80,29 +87,20 @@ fn main() -> ExitCode {
     }
     host.shutdown();
 
+    let canvas = render_canvas(target, &html_source, &css_source, width, height);
+
     if let Some(out_path) = cli.switch_value("out") {
-        let dom = html::parse(&html_source);
-        let stylesheet = css::parse(&css_source);
-        let styled = style::style_tree(&dom, &stylesheet);
-        if let Some(root_styled) = styled
-            .children
-            .iter()
-            .find(|n| matches!(n.display(), style::Display::Block))
-        {
-            let mut viewport = Dimensions::default();
-            viewport.content.width = width;
-            viewport.content.height = height;
-            let layout_root = layout_tree(root_styled, viewport);
-            let display_list = build_display_list(&layout_root);
-            let tree = LayerTree {
-                root: Layer::new(Id(1), display_list),
-            };
-            let canvas = Compositor::composite(&tree, width as usize, height as usize);
-            if let Err(e) = write_ppm(out_path, &canvas) {
-                log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
-                return ExitCode::FAILURE;
-            }
-            log(Level::Info, "browser", &format!("wrote {out_path}"));
+        if let Err(e) = write_ppm(out_path, &canvas) {
+            log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
+            return ExitCode::FAILURE;
+        }
+        log(Level::Info, "browser", &format!("wrote {out_path}"));
+    }
+
+    if cli.has_switch("gui") {
+        if let Err(e) = run_gui(target.clone(), canvas) {
+            log(Level::Error, "browser", &format!("gui error: {e}"));
+            return ExitCode::FAILURE;
         }
     }
 
@@ -110,7 +108,10 @@ fn main() -> ExitCode {
 }
 
 fn load_source(target: &str) -> Result<String, String> {
-    if target.starts_with("http://") {
+    if target.starts_with("https://") {
+        let res = fetch_https(target).map_err(|e| format!("https error: {e:?}"))?;
+        Ok(res.body_text())
+    } else if target.starts_with("http://") {
         let url = Gurl::parse(target);
         let req = HttpRequest::get(url);
         let res = fetch_http(&req).map_err(|e| format!("network error: {e:?}"))?;
@@ -118,6 +119,218 @@ fn load_source(target: &str) -> Result<String, String> {
     } else {
         fs::read_to_string(target).map_err(|e| format!("failed to read {target}: {e}"))
     }
+}
+
+fn render_canvas(title: &str, html_source: &str, css_source: &str, width: f32, height: f32) -> Canvas {
+    let dom = html::parse(html_source);
+    let stylesheet = css::parse(css_source);
+    let styled = style::style_tree(&dom, &stylesheet);
+
+    let mut page_display_list = Vec::new();
+    if let Some(root_styled) = styled
+        .children
+        .iter()
+        .find(|n| matches!(n.display(), style::Display::Block))
+    {
+        let mut viewport = Dimensions::default();
+        viewport.content.width = width;
+        viewport.content.height = (height - 28.0).max(0.0);
+        let layout_root = layout_tree(root_styled, viewport);
+        page_display_list = build_display_list(&layout_root);
+    }
+
+    let mut page_layer = Layer::new(Id(2), page_display_list);
+    page_layer.offset_y = 28.0;
+
+    let bar_bg = Color {
+        r: 235,
+        g: 235,
+        b: 240,
+        a: 255,
+    };
+    let bar_fg = Color {
+        r: 30,
+        g: 30,
+        b: 35,
+        a: 255,
+    };
+    let mut root = Layer::new(
+        Id(1),
+        vec![
+            DisplayCommand::SolidColor(
+                bar_bg,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height: 28.0,
+                },
+            ),
+            DisplayCommand::DrawText(
+                title.to_string(),
+                bar_fg,
+                Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: width - 20.0,
+                    height: 14.0,
+                },
+            ),
+        ],
+    );
+    root.children.push(page_layer);
+
+    Compositor::composite(&LayerTree { root }, width as usize, height as usize)
+}
+
+struct GpuState {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+}
+
+struct BrowserApp {
+    title: String,
+    canvas: Canvas,
+    window: Option<Arc<Window>>,
+    gpu: Option<GpuState>,
+}
+
+impl ApplicationHandler for BrowserApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            let attrs = Window::default_attributes()
+                .with_title(format!("Rustium — {}", self.title))
+                .with_inner_size(LogicalSize::new(
+                    self.canvas.width as f64,
+                    self.canvas.height as f64,
+                ));
+            let window = Arc::new(event_loop.create_window(attrs).unwrap());
+            let size = window.inner_size();
+
+            let instance = wgpu::Instance::default();
+            let surface = instance.create_surface(window.clone()).unwrap();
+            let adapter = pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+            .expect("no compatible wgpu adapter");
+            let (device, queue) = pollster_block(adapter.request_device(&Default::default()))
+                .expect("failed to create wgpu device");
+
+            let caps = surface.get_capabilities(&adapter);
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| *f == wgpu::TextureFormat::Rgba8UnormSrgb || *f == wgpu::TextureFormat::Bgra8UnormSrgb)
+                .unwrap_or(caps.formats[0]);
+
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                format,
+                width: size.width.max(1),
+                height: size.height.max(1),
+                present_mode: caps.present_modes[0],
+                alpha_mode: caps.alpha_modes[0],
+                color_space: Default::default(),
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            };
+            surface.configure(&device, &config);
+
+            self.window = Some(window);
+            self.gpu = Some(GpuState {
+                surface,
+                device,
+                queue,
+                config,
+            });
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.config.width = new_size.width.max(1);
+                    gpu.config.height = new_size.height.max(1);
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(gpu) = &self.gpu {
+                    if let wgpu::CurrentSurfaceTexture::Success(frame) =
+                        gpu.surface.get_current_texture()
+                    {
+                        let w = gpu.config.width.min(self.canvas.width as u32);
+                        let h = gpu.config.height.min(self.canvas.height as u32);
+                        let bgra = gpu.config.format == wgpu::TextureFormat::Bgra8Unorm
+                            || gpu.config.format == wgpu::TextureFormat::Bgra8UnormSrgb;
+                        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h as usize {
+                            for x in 0..w as usize {
+                                let px = self.canvas.pixels[y * self.canvas.width + x];
+                                if bgra {
+                                    bytes.extend_from_slice(&[px.b, px.g, px.r, px.a]);
+                                } else {
+                                    bytes.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+                                }
+                            }
+                        }
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &frame.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &bytes,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(4 * w),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        gpu.queue.present(frame);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    loop {
+        if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+            return val;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn run_gui(title: String, canvas: Canvas) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = BrowserApp {
+        title,
+        canvas,
+        window: None,
+        gpu: None,
+    };
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
 fn write_ppm(path: &str, canvas: &Canvas) -> std::io::Result<()> {

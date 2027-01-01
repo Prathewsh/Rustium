@@ -1,9 +1,12 @@
 use crate::css::{Color, Value};
+use crate::dom::NodeData;
+use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::layout::{BoxType, LayoutBox, Rect};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
     SolidColor(Color, Rect),
+    DrawText(String, Color, Rect),
 }
 
 pub type DisplayList = Vec<DisplayCommand>;
@@ -30,15 +33,44 @@ impl Canvas {
     }
 
     pub fn paint_item(&mut self, item: &DisplayCommand) {
-        let DisplayCommand::SolidColor(color, rect) = *item;
-        let x0 = (rect.x.max(0.0) as usize).min(self.width);
-        let y0 = (rect.y.max(0.0) as usize).min(self.height);
-        let x1 = ((rect.x + rect.width).max(0.0) as usize).min(self.width);
-        let y1 = ((rect.y + rect.height).max(0.0) as usize).min(self.height);
+        match item {
+            DisplayCommand::SolidColor(color, rect) => {
+                let x0 = (rect.x.max(0.0) as usize).min(self.width);
+                let y0 = (rect.y.max(0.0) as usize).min(self.height);
+                let x1 = ((rect.x + rect.width).max(0.0) as usize).min(self.width);
+                let y1 = ((rect.y + rect.height).max(0.0) as usize).min(self.height);
 
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.pixels[y * self.width + x] = color;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        self.pixels[y * self.width + x] = *color;
+                    }
+                }
+            }
+            DisplayCommand::DrawText(text, color, rect) => {
+                let mut cursor_x = rect.x.max(0.0) as usize;
+                let base_y = rect.y.max(0.0) as usize;
+                for ch in text.chars() {
+                    let rows = font::glyph(ch);
+                    for (dy, bits) in rows.iter().enumerate() {
+                        let y = base_y + dy;
+                        if y >= self.height {
+                            break;
+                        }
+                        for dx in 0..GLYPH_WIDTH {
+                            if (bits >> (GLYPH_WIDTH - 1 - dx)) & 1 == 1 {
+                                let x = cursor_x + dx;
+                                if x < self.width {
+                                    self.pixels[y * self.width + x] = *color;
+                                }
+                            }
+                        }
+                    }
+                    cursor_x += GLYPH_WIDTH + 1;
+                    if cursor_x >= self.width {
+                        break;
+                    }
+                }
+                let _ = GLYPH_HEIGHT;
             }
         }
     }
@@ -62,8 +94,47 @@ pub fn paint(layout_root: &LayoutBox<'_>, bounds: Rect) -> Canvas {
 fn render_layout_box(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
     render_background(list, layout_box);
     render_borders(list, layout_box);
+    render_text(list, layout_box);
     for child in &layout_box.children {
         render_layout_box(list, child);
+    }
+}
+
+fn render_text(list: &mut DisplayList, layout_box: &LayoutBox<'_>) {
+    let color = get_color(layout_box, "color").unwrap_or(Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    });
+    match layout_box.box_type {
+        BoxType::InlineNode(style) => {
+            if let NodeData::Text(ref text) = style.node.data {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    list.push(DisplayCommand::DrawText(
+                        trimmed.to_string(),
+                        color,
+                        layout_box.dimensions.content,
+                    ));
+                }
+            }
+        }
+        BoxType::BlockNode(style) => {
+            for child in &style.node.children {
+                if let NodeData::Text(ref text) = child.data {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        list.push(DisplayCommand::DrawText(
+                            trimmed.to_string(),
+                            color,
+                            layout_box.dimensions.content,
+                        ));
+                    }
+                }
+            }
+        }
+        BoxType::AnonymousBlock => {}
     }
 }
 

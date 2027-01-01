@@ -101,9 +101,130 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, NetError> {
         }
     }
 
+    let body = if headers
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        decode_chunked(&body)?
+    } else {
+        body
+    };
+
     Ok(HttpResponse {
         status_code,
         reason,
+        headers,
+        body,
+    })
+}
+
+pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, NetError> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let rest = &data[pos..];
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| NetError::InvalidResponse("malformed chunk size".to_string()))?;
+        let size_str = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| NetError::InvalidResponse("non-utf8 chunk size".to_string()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| NetError::InvalidResponse("invalid hex chunk size".to_string()))?;
+        pos += line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > data.len() {
+            return Err(NetError::InvalidResponse("truncated chunk body".to_string()));
+        }
+        out.extend_from_slice(&data[pos..pos + size]);
+        pos += size + 2;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CookieJar {
+    cookies: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl CookieJar {
+    pub fn store_from_response(&mut self, host: &str, response: &HttpResponse) {
+        if let Some(raw) = response.header("set-cookie") {
+            if let Some((pair, _)) = raw.split_once(';').or(Some((raw, ""))) {
+                if let Some((name, value)) = pair.split_once('=') {
+                    self.cookies
+                        .entry(host.to_ascii_lowercase())
+                        .or_default()
+                        .insert(name.trim().to_string(), value.trim().to_string());
+                }
+            }
+        }
+    }
+
+    pub fn header_for(&self, host: &str) -> Option<String> {
+        let map = self.cookies.get(&host.to_ascii_lowercase())?;
+        if map.is_empty() {
+            return None;
+        }
+        let joined: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        Some(joined.join("; "))
+    }
+}
+
+pub fn fetch_http_with_redirects(
+    mut url: Gurl,
+    max_redirects: usize,
+    jar: &mut CookieJar,
+) -> Result<HttpResponse, NetError> {
+    for _ in 0..=max_redirects {
+        let mut req = HttpRequest::get(url.clone());
+        if let Some(cookie) = jar.header_for(url.host()) {
+            req.headers.insert("Cookie".to_string(), cookie);
+        }
+        let res = fetch_http(&req)?;
+        jar.store_from_response(url.host(), &res);
+        if matches!(res.status_code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = res.header("location") {
+                url = url.resolve(loc);
+                continue;
+            }
+        }
+        return Ok(res);
+    }
+    Err(NetError::InvalidResponse("too many redirects".to_string()))
+}
+
+pub fn fetch_https(url: &str) -> Result<HttpResponse, NetError> {
+    let client = reqwest::blocking::Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent("Rustium/0.1")
+        .build()
+        .map_err(|e| NetError::Io(e.to_string()))?;
+
+    let resp = client.get(url).send().map_err(|e| NetError::Io(e.to_string()))?;
+    let status = resp.status();
+    let mut headers = BTreeMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(val) = v.to_str() {
+            headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+        }
+    }
+    let body = resp
+        .bytes()
+        .map_err(|e| NetError::Io(e.to_string()))?
+        .to_vec();
+
+    Ok(HttpResponse {
+        status_code: status.as_u16(),
+        reason: status.canonical_reason().unwrap_or("").to_string(),
         headers,
         body,
     })
@@ -152,5 +273,21 @@ mod tests {
         assert_eq!(res.reason, "OK");
         assert_eq!(res.header("Content-Type"), Some("text/html"));
         assert_eq!(res.body_text(), "<h1>Hi</h1>");
+    }
+
+    #[test]
+    fn decodes_chunked_response() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
+        let res = parse_response(raw).unwrap();
+        assert_eq!(res.body_text(), "Hello World");
+    }
+
+    #[test]
+    fn stores_and_formats_cookies() {
+        let mut jar = CookieJar::default();
+        let raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc123; Path=/\r\n\r\nok";
+        let res = parse_response(raw).unwrap();
+        jar.store_from_response("example.com", &res);
+        assert_eq!(jar.header_for("example.com").as_deref(), Some("sid=abc123"));
     }
 }

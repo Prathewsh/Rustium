@@ -40,11 +40,18 @@ impl Compositor {
         let ox = parent_x + layer.offset_x;
         let oy = parent_y + layer.offset_y;
         for cmd in &layer.display_list {
-            let shifted = match *cmd {
-                DisplayCommand::SolidColor(color, mut rect) => {
-                    rect.x += ox;
-                    rect.y += oy;
-                    DisplayCommand::SolidColor(color, rect)
+            let shifted = match cmd {
+                DisplayCommand::SolidColor(color, rect) => {
+                    let mut r = *rect;
+                    r.x += ox;
+                    r.y += oy;
+                    DisplayCommand::SolidColor(*color, r)
+                }
+                DisplayCommand::DrawText(text, color, rect) => {
+                    let mut r = *rect;
+                    r.x += ox;
+                    r.y += oy;
+                    DisplayCommand::DrawText(text.clone(), *color, r)
                 }
             };
             canvas.paint_item(&shifted);
