@@ -53,7 +53,14 @@ fn main() -> ExitCode {
     let Some(target) = cli.args().first() else {
         let canvas = render_new_tab(width, height);
         if let Some(out_path) = cli.switch_value("out") {
-            if let Err(e) = write_ppm(out_path, &canvas) {
+            let mut full = canvas;
+            let bar = draw_chrome_for_snapshot("about:newtab", width, height, Theme::Dark);
+            for y in 0..bar.height.min(full.height) {
+                for x in 0..bar.width.min(full.width) {
+                    full.pixels[y * full.width + x] = bar.pixels[y * bar.width + x];
+                }
+            }
+            if let Err(e) = write_ppm(out_path, &full) {
                 log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
                 return ExitCode::FAILURE;
             }
@@ -533,6 +540,20 @@ fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
 
     let label = "Rustium";
     let page_h = (height - CHROME_HEIGHT).max(0.0);
+    let logo_size = 56usize;
+    let logo_x = (width - logo_size as f32) * 0.5;
+    let logo_y = CHROME_HEIGHT + page_h * 0.5 - 78.0;
+    if let Ok(mut logo) = image::decode(include_bytes!("../../../docs/logo.png")) {
+        for px in &mut logo.pixels {
+            if px.a > 0 {
+                px.r = fg.r;
+                px.g = fg.g;
+                px.b = fg.b;
+            }
+        }
+        blit_image_scaled(&mut canvas, &logo, logo_x, logo_y, logo_size);
+    }
+
     if let Some(font) = rustium_blink::font::system_font() {
         let px_size = 64.0_f32;
         let text_w: f32 = label
@@ -540,7 +561,7 @@ fn render_new_tab_themed(width: f32, height: f32, theme: Theme) -> Canvas {
             .map(|ch| font.metrics(ch, px_size).advance_width)
             .sum();
         let mut cursor_x = (width - text_w) * 0.5;
-        let baseline_y = CHROME_HEIGHT + page_h * 0.5 + px_size * 0.32;
+        let baseline_y = CHROME_HEIGHT + page_h * 0.5 + 36.0;
         for ch in label.chars() {
             let (metrics, bitmap) = font.rasterize(ch, px_size);
             let gx = (cursor_x + metrics.xmin as f32) as isize;
@@ -756,6 +777,40 @@ fn blit_svg(canvas: &mut Canvas, x: f32, y: f32, svg: &[u8]) {
             },
         ));
     }
+}
+
+fn draw_chrome_for_snapshot(url: &str, width: f32, height: f32, theme: Theme) -> Canvas {
+    let tab = Tab::new(url.to_string(), Canvas::new(1, 1), Vec::new());
+    let app = BrowserApp {
+        tabs: vec![tab],
+        active_tab: 0,
+        theme,
+        settings_open: false,
+        address_bar: if url == "about:newtab" {
+            String::new()
+        } else {
+            url.to_string()
+        },
+        address_focused: false,
+        cursor_idx: 0,
+        sel_anchor: None,
+        dragging_omnibox: false,
+        cursor_visible: false,
+        last_blink: Instant::now(),
+        cursor_pos: (0.0, 0.0),
+        in_chrome_hover: false,
+        chrome_dirty: false,
+        chrome_cache: None,
+        upload_buf: Vec::new(),
+        scroll_y: 0.0,
+        modifiers: Modifiers::default(),
+        width,
+        height,
+        css_source: String::new(),
+        window: None,
+        gpu: None,
+    };
+    draw_chrome(&app)
 }
 
 fn draw_chrome(app: &BrowserApp) -> Canvas {
@@ -1172,12 +1227,72 @@ struct BrowserApp {
     gpu: Option<GpuState>,
 }
 
-const MENU_ITEMS: &[(&str, &str)] = &[
-    ("New Tab", "about:newtab"),
-    ("History", "rustium://history"),
-    ("Settings", "rustium://settings"),
-    ("About Rustium", "rustium://about"),
+enum MenuEntry {
+    Item {
+        label: &'static str,
+        shortcut: &'static str,
+        dest: &'static str,
+    },
+    Separator,
+}
+
+const MENU_WIDTH: f32 = 256.0;
+const MENU_ROW_H: f32 = 30.0;
+const MENU_SEP_H: f32 = 9.0;
+
+const MENU_ENTRIES: &[MenuEntry] = &[
+    MenuEntry::Item { label: "New Tab", shortcut: "Cmd+T", dest: "about:newtab" },
+    MenuEntry::Item { label: "New Window", shortcut: "Cmd+N", dest: "about:newtab" },
+    MenuEntry::Separator,
+    MenuEntry::Item { label: "History", shortcut: ">", dest: "rustium://history" },
+    MenuEntry::Item { label: "Downloads", shortcut: ">", dest: "rustium://history" },
+    MenuEntry::Item { label: "Bookmarks", shortcut: ">", dest: "rustium://settings" },
+    MenuEntry::Item { label: "Extensions", shortcut: ">", dest: "rustium://about" },
+    MenuEntry::Separator,
+    MenuEntry::Item { label: "Settings", shortcut: "Cmd+,", dest: "rustium://settings" },
+    MenuEntry::Item { label: "About Rustium", shortcut: ">", dest: "rustium://about" },
 ];
+
+fn menu_total_height() -> f32 {
+    MENU_ENTRIES
+        .iter()
+        .map(|e| match e {
+            MenuEntry::Item { .. } => MENU_ROW_H,
+            MenuEntry::Separator => MENU_SEP_H,
+        })
+        .sum::<f32>()
+        + 12.0
+}
+
+fn menu_hit_test(rel_y: f32) -> Option<&'static str> {
+    let mut y = 6.0_f32;
+    for entry in MENU_ENTRIES {
+        match entry {
+            MenuEntry::Item { dest, .. } => {
+                if rel_y >= y && rel_y < y + MENU_ROW_H {
+                    return Some(dest);
+                }
+                y += MENU_ROW_H;
+            }
+            MenuEntry::Separator => y += MENU_SEP_H,
+        }
+    }
+    None
+}
+
+fn menu_icon_svg(label: &str, hex: &str) -> String {
+    let path = match label {
+        "New Tab" => r#"M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11z"#,
+        "New Window" => r#"M19 4H5c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.89-2-2-2zm0 14H5V8h14v10z"#,
+        "History" => r#"M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"#,
+        "Downloads" => r#"M5 20h14v-2H5v2zm7-18v10.17l3.59-3.58L17 10l-5 5-5-5 1.41-1.41L11 12.17V2h1z"#,
+        "Bookmarks" => r#"M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"#,
+        "Extensions" => r#"M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-2 .9-2 2v3.8h1.5a2.5 2.5 0 0 1 0 5H2V20c0 1.1.9 2 2 2h3.8v-1.5a2.5 2.5 0 0 1 5 0V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"#,
+        "Settings" => r#"M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.61l-1.92-3.32a.5.5 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84a.484.484 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.5.5 0 0 0-.59.22L2.74 8.87a.5.5 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.61l1.92 3.32c.12.22.37.3.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"#,
+        _ => r#"M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"#,
+    };
+    format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="{hex}"><path d="{path}"/></svg>"##)
+}
 
 impl BrowserApp {
     fn open_internal_tab(&mut self, url: &str) {
@@ -1364,16 +1479,15 @@ impl ApplicationHandler for BrowserApp {
                 let logical_x = (self.cursor_pos.0 / scale) as f32;
                 let logical_y = (self.cursor_pos.1 / scale) as f32;
                 if self.settings_open {
-                    let menu_left = self.width - 178.0;
+                    let menu_left = self.width - MENU_WIDTH - 10.0;
                     let menu_top = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
-                    let menu_h = MENU_ITEMS.len() as f32 * 30.0 + 12.0;
+                    let menu_h = menu_total_height();
                     if logical_x >= menu_left
-                        && logical_x <= menu_left + 168.0
+                        && logical_x <= menu_left + MENU_WIDTH
                         && logical_y >= menu_top
                         && logical_y <= menu_top + menu_h
                     {
-                        let row = ((logical_y - menu_top - 6.0) / 30.0) as usize;
-                        if let Some(&(_, dest)) = MENU_ITEMS.get(row) {
+                        if let Some(dest) = menu_hit_test(logical_y - menu_top) {
                             self.open_internal_tab(dest);
                         }
                         self.settings_open = false;
@@ -1821,28 +1935,65 @@ impl ApplicationHandler for BrowserApp {
 
                         let mut menu_overlay: Option<(f32, f32, Canvas)> = None;
                         if self.settings_open {
-                            let mw = 168usize;
-                            let mh = MENU_ITEMS.len() * 30 + 12;
+                            let mw = MENU_WIDTH as usize;
+                            let mh = menu_total_height() as usize;
                             let mut mc = Canvas::new(mw, mh);
-                            mc.paint_item(&DisplayCommand::SolidColor(
-                                self.theme.hover_bg(),
+                            fill_rounded_rect(
+                                &mut mc,
                                 Rect { x: 0.0, y: 0.0, width: mw as f32, height: mh as f32 },
-                            ));
+                                12.0,
+                                self.theme.hover_bg(),
+                            );
                             fill_rounded_rect(
                                 &mut mc,
                                 Rect { x: 1.0, y: 1.0, width: (mw - 2) as f32, height: (mh - 2) as f32 },
-                                8.0,
+                                11.0,
                                 self.theme.toolbar_bg(),
                             );
-                            for (i, (label, _)) in MENU_ITEMS.iter().enumerate() {
-                                let ry = 6.0 + i as f32 * 30.0;
-                                mc.paint_item(&DisplayCommand::DrawText(
-                                    (*label).to_string(),
-                                    self.theme.text_primary(),
-                                    Rect { x: 16.0, y: ry + 7.0, width: (mw - 24) as f32, height: 16.0 },
-                                ));
+                            let mut ry = 6.0_f32;
+                            let icon_hex = self.theme.icon_hex();
+                            for entry in MENU_ENTRIES {
+                                match entry {
+                                    MenuEntry::Item { label, shortcut, .. } => {
+                                        let icon = menu_icon_svg(label, icon_hex);
+                                        blit_svg(&mut mc, 14.0, ry + 7.0, icon.as_bytes());
+                                        mc.paint_item(&DisplayCommand::DrawText(
+                                            (*label).to_string(),
+                                            self.theme.text_primary(),
+                                            Rect { x: 40.0, y: ry + 7.0, width: 150.0, height: 16.0 },
+                                        ));
+                                        let sc_w = measure_prefix(shortcut, shortcut.chars().count());
+                                        mc.paint_item(&DisplayCommand::DrawText(
+                                            (*shortcut).to_string(),
+                                            self.theme.text_muted(),
+                                            Rect {
+                                                x: mw as f32 - sc_w - 14.0,
+                                                y: ry + 7.0,
+                                                width: sc_w + 4.0,
+                                                height: 16.0,
+                                            },
+                                        ));
+                                        ry += MENU_ROW_H;
+                                    }
+                                    MenuEntry::Separator => {
+                                        mc.paint_item(&DisplayCommand::SolidColor(
+                                            self.theme.hover_bg(),
+                                            Rect {
+                                                x: 10.0,
+                                                y: ry + 4.0,
+                                                width: (mw - 20) as f32,
+                                                height: 1.0,
+                                            },
+                                        ));
+                                        ry += MENU_SEP_H;
+                                    }
+                                }
                             }
-                            menu_overlay = Some((self.width - 178.0, TAB_BAR_HEIGHT + TOOLBAR_HEIGHT, mc));
+                            menu_overlay = Some((
+                                self.width - MENU_WIDTH - 10.0,
+                                TAB_BAR_HEIGHT + TOOLBAR_HEIGHT,
+                                mc,
+                            ));
                         }
 
                         for y in 0..dst_h {
