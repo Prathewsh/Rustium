@@ -45,16 +45,6 @@ open target/macos/Rustium.app
 
 The browser handles network requests outside the renderer sandbox. Scripted pages run in subprocesses with a three-second reply deadline. If a renderer stops responding, the browser can keep displaying the last committed page. macOS uses Seatbelt and Linux uses a seccomp-BPF syscall allowlist.
 
-### Controls
-
-| Action | Shortcut or control |
-| --- | --- |
-| Navigate or search | Click the address bar, type, and press `Enter` |
-| Edit the address | Drag to select, use `Cmd/Ctrl+A` to select all, or press `Backspace` to delete |
-| Open or close a tab | `Cmd/Ctrl+T` or `+` to open, `Cmd/Ctrl+W` or the tab’s close button to close |
-| Switch tabs | `Cmd/Ctrl+Tab` or click a tab |
-| Navigate history | Use the Back, Forward, and Reload buttons |
-
 ## Local pages and snapshots
 
 Open a local file with an additional stylesheet and a custom window size.
@@ -104,8 +94,9 @@ Rustium applies matching content stylesheets to HTTP and HTTPS pages and runs su
 | `crates/content` | `content/` | Browser/renderer IPC, DOM bindings, CRX3 loading, and renderer isolation |
 | `crates/browser` | `chrome/` | Native browser window, tabs, address bar, navigation, and headless output |
 
-## Testing and performance
+## Guides
 
+- [Accessibility and browser controls](ACCESSIBILITY.md) covers keyboard shortcuts, address bar editing, tabs, and page navigation.
 - [Build and test Rustium](docs/testing.md) covers workspace checks and the end-to-end page runtime test.
 - [Memory benchmark](docs/benchmarks.md) compares Rustium with Chrome for Testing and explains how to reproduce the results.
 - [Memory management and leak checks](docs/memory.md) covers cache limits, the diagnostic build, and renderer stress tests.
