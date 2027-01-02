@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use crate::css::{Color, Value};
 use crate::dom::NodeData;
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
@@ -9,7 +10,7 @@ pub enum DisplayCommand {
     SolidColor(Color, Rect),
     DrawText(String, Color, Rect),
     DrawSizedText(String, Color, Rect, f32),
-    DrawImage(DecodedImage, Rect),
+    DrawImage(Arc<DecodedImage>, Rect),
 }
 
 pub type DisplayList = Vec<DisplayCommand>;
@@ -57,9 +58,18 @@ impl Canvas {
     }
 
     pub fn paint_item(&mut self, item: &DisplayCommand) {
+        self.paint_offset(item, 0.0, 0.0);
+    }
+
+    pub fn paint_offset(&mut self, item: &DisplayCommand, x: f32, y: f32) {
+        let shifted = |mut rect: Rect| {
+            rect.x += x;
+            rect.y += y;
+            rect
+        };
         match item {
             DisplayCommand::SolidColor(color, rect) => {
-                let rect = self.device_rect(*rect);
+                let rect = self.device_rect(shifted(*rect));
                 let x0 = (rect.x.max(0.0) as usize).min(self.width);
                 let y0 = (rect.y.max(0.0) as usize).min(self.height);
                 let x1 = ((rect.x + rect.width).max(0.0) as usize).min(self.width);
@@ -78,7 +88,7 @@ impl Canvas {
                     _ => 14.0,
                 };
                 let px_size = px_size * self.scale;
-                let rect = self.device_rect(*rect);
+                let rect = self.device_rect(shifted(*rect));
                 if px_size <= 0.0 {
                     return;
                 }
@@ -138,7 +148,7 @@ impl Canvas {
                 }
             }
             DisplayCommand::DrawImage(img, rect) => {
-                let rect = self.device_rect(*rect);
+                let rect = self.device_rect(shifted(*rect));
                 let base_x = rect.x.max(0.0) as isize;
                 let base_y = rect.y.max(0.0) as isize;
                 let width = (img.width as f32 * self.scale).round() as usize;
@@ -184,10 +194,7 @@ fn blend_pixel(source: Color, destination: Color, coverage: u8) -> Color {
 }
 
 pub fn build_display_list(layout_root: &LayoutBox<'_>) -> DisplayList {
-    let mut list = Vec::new();
-    let mut fetcher = |src: &str| std::fs::read(src).ok();
-    render_layout_box(&mut list, layout_root, &mut fetcher, false);
-    list
+    build_display_list_with_fetcher(layout_root, |src| std::fs::read(src).ok())
 }
 
 pub fn build_display_list_with_fetcher<F>(layout_root: &LayoutBox<'_>, mut fetcher: F) -> DisplayList
@@ -195,7 +202,16 @@ where
     F: FnMut(&str) -> Option<Vec<u8>>,
 {
     let mut list = Vec::new();
-    render_layout_box(&mut list, layout_root, &mut fetcher, false);
+    // A display list owns one decoded bitmap per source, even when many
+    // boxes refer to that image. No global cache keeps dead pages alive.
+    let mut images = std::collections::HashMap::new();
+    let mut lookup = |src: &str| {
+        images.entry(src.to_owned()).or_insert_with(|| {
+            let bytes = fetcher(src)?;
+            image::decode(&bytes).ok().map(Arc::new)
+        }).clone()
+    };
+    render_layout_box(&mut list, layout_root, &mut lookup, false);
     list
 }
 
@@ -214,7 +230,7 @@ fn render_layout_box<F>(
     fetcher: &mut F,
     in_link: bool,
 ) where
-    F: FnMut(&str) -> Option<Vec<u8>>,
+    F: FnMut(&str) -> Option<Arc<DecodedImage>>,
 {
     let is_link = in_link
         || matches!(
@@ -233,7 +249,7 @@ fn render_layout_box<F>(
 
 fn render_image<F>(list: &mut DisplayList, layout_box: &LayoutBox<'_>, fetcher: &mut F)
 where
-    F: FnMut(&str) -> Option<Vec<u8>>,
+    F: FnMut(&str) -> Option<Arc<DecodedImage>>,
 {
     let style = match layout_box.box_type {
         BoxType::BlockNode(s) | BoxType::InlineNode(s) => s,
@@ -248,13 +264,8 @@ where
     let Some(src) = el.attr("src") else {
         return;
     };
-    if let Some(bytes) = fetcher(src) {
-        if let Ok(decoded) = image::decode(&bytes) {
-            list.push(DisplayCommand::DrawImage(
-                decoded,
-                layout_box.dimensions.content,
-            ));
-        }
+    if let Some(decoded) = fetcher(src) {
+        list.push(DisplayCommand::DrawImage(decoded, layout_box.dimensions.content));
     }
 }
 
@@ -367,6 +378,31 @@ mod tests {
     use super::*;
     use crate::layout::{layout_tree, Dimensions};
     use crate::{css, html, style};
+
+    #[test]
+    fn duplicate_images_share_storage_only_for_the_display_list_lifetime() {
+        let doc = html::parse("<div><img src='tile'><img src='tile'></div>");
+        let sheet = css::parse("div {display:block}");
+        let styled = style::style_tree(&doc, &sheet);
+        let mut viewport = Dimensions::default();
+        viewport.content.width = 500.0;
+        let layout = layout_tree(&styled.children[0], viewport);
+        let mut calls = 0;
+        let list = build_display_list_with_fetcher(&layout, |_| {
+            calls += 1;
+            Some(br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#.to_vec())
+        });
+        let mut images = list.iter().filter_map(|item| match item {
+            DisplayCommand::DrawImage(img, _) => Some(img),
+            _ => None,
+        });
+        let first = images.next().unwrap();
+        assert!(Arc::ptr_eq(first, images.next().unwrap()));
+        assert_eq!(calls, 1);
+        let weak = Arc::downgrade(first);
+        drop(list);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn paints_background_color() {

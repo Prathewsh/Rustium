@@ -14,7 +14,7 @@ use rustium_blink::layout::{collect_links, layout_tree, Dimensions, Rect};
 use rustium_blink::painting::{build_display_list_with_fetcher, Canvas, DisplayCommand};
 use rustium_blink::{css, html, style};
 use rustium_cc::{Compositor, Layer, LayerTree};
-use rustium_content::browser::run_document_in_subprocess;
+use rustium_content::browser::{PageEvent, PageSession, PageUpdate};
 use rustium_content::extensions::Extension;
 use rustium_content::renderer::collect_page_scripts;
 use rustium_net::{fetch_web, fetch_web_with_url};
@@ -100,9 +100,12 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut frame, links) = render_page(&page.url, &page.html, &css_source, width, height, extension.as_ref());
+    let (mut frame, mut links) = render_page(&page.url, &page.html, &css_source, width, height, extension.as_ref());
 
     if let Some(out_path) = cli.switch_value("out") {
+        if let Some(ms) = cli.switch_value("wait-ms").and_then(|s| s.parse::<u32>().ok()) {
+            frame.wait_for_scripts(Duration::from_millis(ms.into()), &mut links);
+        }
         if let Err(e) = write_ppm(out_path, frame.rasterize(1.0)) {
             log(Level::Error, "browser", &format!("failed to write ppm: {e}"));
             return ExitCode::FAILURE;
@@ -112,6 +115,7 @@ fn main() -> ExitCode {
 
     if cli.has_switch("gui") {
         let favicon = fetch_favicon(&page.url, &page.html);
+        drop(page.html);
         if let Err(e) = run_gui(page.url, frame, links, favicon, css_source, extension) {
             log(Level::Error, "browser", &format!("gui error: {e}"));
             return ExitCode::FAILURE;
@@ -268,11 +272,9 @@ fn collect_page_styles(
 ) {
     if let Some(element) = node.as_element() {
         let media = element.attr("media").unwrap_or("").trim();
-        let applies = media.is_empty() || media.split(',').any(|query| {
-            matches!(query.trim().to_ascii_lowercase().as_str(), "all" | "screen")
-        });
+        let applies = stylesheet.viewport.matches(media);
         if applies && element.tag_name == "style" {
-            stylesheet.rules.extend(css::parse(&node.text_content()).rules);
+            stylesheet.rules.extend(css::parse_for_viewport(&node.text_content(), stylesheet.viewport).rules);
         }
         if applies
             && element.tag_name == "link"
@@ -283,7 +285,7 @@ fn collect_page_styles(
             })
         {
             if let Some(bytes) = element.attr("href").and_then(&mut *load) {
-                stylesheet.rules.extend(css::parse(&String::from_utf8_lossy(&bytes)).rules);
+                stylesheet.rules.extend(css::parse_for_viewport(&String::from_utf8_lossy(&bytes), stylesheet.viewport).rules);
             }
         }
     }
@@ -314,61 +316,147 @@ fn render_page(
         .into_iter()
         .flat_map(|extension| extension.content_for(&document))
         .collect();
-    let mut stylesheet = css::parse(
-        "html, body, div, p, h1, h2, h3, h4, ul, ol, li, form, header, footer, main, section, nav, article, center { display: block; }\n\
-         h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.17em; }\n",
-    );
-    stylesheet.rules.extend(css::parse(user_css).rules);
+    let mut sources = vec![user_css.to_owned()];
     for (styles, _) in &matching {
-        for source in *styles {
-            stylesheet.rules.extend(css::parse(source).rules);
-        }
+        sources.extend(styles.iter().cloned());
     }
-    collect_page_styles(&dom, &mut stylesheet, &mut load_resource);
     let extension_scripts: Vec<_> = matching
         .iter()
         .flat_map(|(_, scripts)| scripts.iter().map(String::as_str))
         .collect();
     let page_scripts = collect_page_scripts(&dom, &mut load_resource);
-    if !extension_scripts.is_empty() || !page_scripts.is_empty() {
-        match run_document_in_subprocess(&mut dom, &page_scripts, &extension_scripts) {
-            Ok(errors) => {
-                if let Some(first) = errors.first() {
-                    let first_line = first.lines().next().unwrap_or(first);
-                    log(Level::Warn, "renderer", &format!("{} script error(s) on {}. First error: {first_line}", errors.len(), document.spec()));
-                }
-            }
-            Err(error) => log(Level::Warn, "renderer", &error),
-        }
+    let modules = dom.find_by_tag("script").iter().any(|node| {
+        node.as_element().and_then(|tag| tag.attr("type"))
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
+    });
+    fn has_handler(node: &Node) -> bool {
+        node.as_element().is_some_and(|el| ["onclick", "onkeydown", "onkeyup"].iter().any(|name| el.attr(name).is_some()))
+            || node.children.iter().any(has_handler)
     }
-    let styled = style::style_tree(&dom, &stylesheet);
-    let mut viewport = Dimensions::default();
-    viewport.content.width = width;
-    viewport.content.height = (height - CHROME_HEIGHT).max(0.0);
-    let layout_root = layout_tree(&styled, viewport);
-    let links = collect_links(&layout_root)
-        .into_iter()
-        .filter_map(|(rect, href)| {
-            if !base_gurl.is_valid() {
-                return Some((rect, href));
-            }
-            let resolved = base_gurl.resolve(&href);
-            resolved.is_valid().then(|| (rect, resolved.to_string()))
-        })
-        .collect();
-
-    let page_display_list = build_display_list_with_fetcher(&layout_root, load_resource);
-
-    let mut page_layer = Layer::new(Id(2), page_display_list);
-    page_layer.offset_y = CHROME_HEIGHT;
-
-    let mut root = Layer::new(Id(1), Vec::new());
-    root.children.push(page_layer);
-
+    let session = if modules || has_handler(&dom) || !extension_scripts.is_empty() || !page_scripts.is_empty() {
+        PageSession::start(&mut dom, page_scripts, &extension_scripts, base_url, base_gurl.spec(),
+            (width, (height - CHROME_HEIGHT).max(0.0)))
+            .map_err(|error| log(Level::Warn, "renderer", &error)).ok()
+    } else {
+        None
+    };
+    let mut page = PageDocument {
+        session,
+        targets: Vec::new(),
+        clicks: Default::default(),
+        dom,
+        base_gurl,
+        base_url: base_url.to_owned(),
+        sources,
+        resources: Default::default(),
+    };
+    let (tree, links) = page.layout(width, height);
     (
-        PageFrame::Document { tree: LayerTree { root }, width: width as usize, height: height as usize, raster: None },
+        PageFrame::Document {
+            page: Box::new(page),
+            tree,
+            width: width as usize,
+            height: height as usize,
+            raster: None,
+        },
         links,
     )
+}
+
+// Keep the post-script DOM so resizing never re-executes page code.
+struct PageDocument {
+    session: Option<PageSession>,
+    targets: Vec<(Rect, Vec<usize>)>,
+    clicks: std::collections::VecDeque<Option<String>>,
+    dom: Node,
+    base_gurl: Gurl,
+    base_url: String,
+    sources: Vec<String>,
+    resources: ResourceCache,
+}
+
+// Page scripts may rotate image URLs indefinitely. Only keep resources
+// used by the current layout, and bound both bytes and failed lookups.
+#[derive(Default)]
+struct ResourceCache {
+    entries: std::collections::HashMap<String, Option<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl ResourceCache {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    fn load(&mut self, reference: &str, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        if let Some(value) = self.entries.get(reference) {
+            return value.clone();
+        }
+        let value = fetch();
+        let cost = reference.len() + value.as_ref().map_or(0, Vec::capacity);
+        if self.entries.len() < Self::MAX_ENTRIES && cost <= Self::MAX_BYTES - self.bytes {
+            self.entries.insert(reference.into(), value.clone());
+            self.bytes += cost;
+        }
+        value
+    }
+
+    fn retain(&mut self, used: &std::collections::HashSet<String>) {
+        self.entries.retain(|key, value| {
+            if used.contains(key) { return true; }
+            self.bytes -= key.len() + value.as_ref().map_or(0, Vec::capacity);
+            false
+        });
+    }
+}
+
+impl PageDocument {
+    fn layout(&mut self, width: f32, height: f32) -> (LayerTree, Vec<(Rect, String)>) {
+        let Self { dom, base_gurl, base_url, sources, resources, targets, session, .. } = self;
+        let mut used = std::collections::HashSet::new();
+        let mut load_resource = |reference: &str| {
+            used.insert(reference.to_owned());
+            resources.load(reference, || load_page_resource(base_url, base_gurl, reference))
+        };
+        let mut viewport = Dimensions::default();
+        viewport.content.width = width;
+        viewport.content.height = (height - CHROME_HEIGHT).max(0.0);
+        let size = css::Viewport { width, height: viewport.content.height };
+        let mut stylesheet = css::parse_for_viewport(
+            "html, body, div, p, h1, h2, h3, h4, ul, ol, li, form, header, footer, main, section, nav, article, center { display: block; }\n\
+             h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.17em; }\n",
+            size,
+        );
+        for source in sources {
+            stylesheet.rules.extend(css::parse_for_viewport(source, size).rules);
+        }
+        collect_page_styles(dom, &mut stylesheet, &mut load_resource);
+        let styled = style::style_tree(dom, &stylesheet);
+        let layout_root = layout_tree(&styled, viewport);
+        if session.is_some() {
+            *targets = rustium_blink::layout::event_targets(dom, &layout_root);
+        }
+        let links = collect_links(&layout_root)
+            .into_iter()
+            .filter_map(|(rect, href)| {
+                if !base_gurl.is_valid() {
+                    return Some((rect, href));
+                }
+                let resolved = base_gurl.resolve(&href);
+                resolved.is_valid().then(|| (rect, resolved.to_string()))
+            })
+            .collect();
+
+        let page_display_list = build_display_list_with_fetcher(&layout_root, load_resource);
+
+        resources.retain(&used);
+        let mut page_layer = Layer::new(Id(2), page_display_list);
+        page_layer.offset_y = CHROME_HEIGHT;
+
+        let mut root = Layer::new(Id(1), Vec::new());
+        root.children.push(page_layer);
+
+        (LayerTree { root }, links)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1088,7 +1176,7 @@ fn blit_image_scaled(canvas: &mut Canvas, img: &DecodedImage, x: f32, y: f32, ta
 fn blit_svg(canvas: &mut Canvas, x: f32, y: f32, svg: &[u8]) {
     if let Ok(img) = rustium_blink::image::decode_svg(svg) {
         canvas.paint_item(&DisplayCommand::DrawImage(
-            img,
+            Arc::new(img),
             Rect {
                 x,
                 y,
@@ -1544,8 +1632,10 @@ struct GpuState {
 }
 
 enum PageFrame {
+    DormantInternal,
     Bitmap(Canvas),
     Document {
+        page: Box<PageDocument>,
         tree: LayerTree,
         width: usize,
         height: usize,
@@ -1562,15 +1652,52 @@ impl From<Canvas> for PageFrame {
 impl PageFrame {
     fn logical_size(&self) -> (usize, usize) {
         match self {
+            Self::DormantInternal => (0, 0),
             Self::Bitmap(canvas) => (canvas.width, canvas.height),
             Self::Document { width, height, .. } => (*width, *height),
         }
     }
 
+    fn wait_for_scripts(&mut self, duration: Duration, links: &mut Vec<(Rect, String)>) {
+        let Self::Document { page, tree, width, height, raster } = self else { return };
+        let Some(session) = &page.session else { return };
+        let deadline = Instant::now() + duration;
+        let mut changed = false;
+        while Instant::now() < deadline {
+            match session.poll() {
+                Ok(Some(PageUpdate { dom: Some(dom), .. })) => {
+                    page.dom = dom;
+                    changed = true;
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(4)),
+                Err(_) => break,
+            }
+        }
+        if changed {
+            (*tree, *links) = page.layout(*width as f32, *height as f32);
+            *raster = None;
+        }
+    }
+
+    fn resize(&mut self, w: f32, h: f32, links: &mut Vec<(Rect, String)>) {
+        if let Self::Document { page, tree, width, height, raster } = self {
+            if (*width, *height) != (w as usize, h as usize) {
+                if let Some(session) = &page.session {
+                    session.send(PageEvent::Resize(w, (h - CHROME_HEIGHT).max(0.0)));
+                }
+                (*tree, *links) = page.layout(w, h);
+                *width = w as usize;
+                *height = h as usize;
+                *raster = None;
+            }
+        }
+    }
+
     fn rasterize(&mut self, scale: f32) -> &Canvas {
         match self {
+            Self::DormantInternal => unreachable!("restore internal tab before painting"),
             Self::Bitmap(canvas) => canvas,
-            Self::Document { tree, width, height, raster } => {
+            Self::Document { tree, width, height, raster, .. } => {
                 if raster.as_ref().is_some_and(|canvas| canvas.scale() != scale) {
                     *raster = None;
                 }
@@ -1600,6 +1727,16 @@ struct Tab {
 }
 
 impl Tab {
+    fn discard_pixels(&mut self) {
+        match &mut self.canvas {
+            PageFrame::Document { raster, .. } => *raster = None,
+            PageFrame::Bitmap(_) if self.url == "about:newtab" || self.url.starts_with("rustium://") => {
+                self.canvas = PageFrame::DormantInternal;
+            }
+            _ => {}
+        }
+    }
+
     fn new(url: String, canvas: impl Into<PageFrame>, links: Vec<(Rect, String)>) -> Self {
         let is_secure = url.starts_with("https://");
         let cert_info = if is_secure {
@@ -1812,7 +1949,61 @@ fn menu_icon_svg(label: &str, hex: &str) -> String {
 }
 
 impl BrowserApp {
+    fn poll_documents(&mut self) {
+        let mut navigate = None;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != self.active_tab {
+                tab.discard_pixels();
+            }
+            let PageFrame::Document { page, tree, width, height, raster } = &mut tab.canvas else { continue };
+            let Some(session) = &page.session else { continue };
+            if let Some(proxy) = self.event_proxy.clone() {
+                session.on_update(move || { let _ = proxy.send_event(()); });
+            }
+            let mut changed = false;
+            for _ in 0..4 {
+                match session.poll() {
+                    Ok(Some(PageUpdate { dom, click_prevented })) => {
+                        if let Some(root) = dom {
+                            page.dom = root;
+                            changed = true;
+                        }
+                        if let Some(prevented) = click_prevented {
+                            let href = page.clicks.pop_front().flatten();
+                            if !prevented && index == self.active_tab && href.is_some() {
+                                navigate = href;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        page.session = None;
+                        page.clicks.clear();
+                        break;
+                    }
+                }
+            }
+            if changed {
+                (*tree, tab.links) = page.layout(*width as f32, *height as f32);
+                *raster = None;
+                if index == self.active_tab {
+                    if let Some(window) = &self.window { window.request_redraw(); }
+                }
+            }
+        }
+        if let Some(href) = navigate {
+            if let Ok(page) = load_source(&normalize_url(&href)) {
+                self.commit_navigation(page);
+                self.scroll_y = 0.0;
+                self.chrome_dirty = true;
+                if let Some(window) = &self.window { window.request_redraw(); }
+            }
+        }
+    }
+
     fn commit_navigation(&mut self, page: PageSource) {
+        self.address_focused = false;
+        self.sel_anchor = None;
         let (canvas, links) = render_page(&page.url, &page.html, &self.css_source, self.width, self.height, self.extension.as_deref());
         let favicon = fetch_favicon(&page.url, &page.html);
         self.address_bar.clone_from(&page.url);
@@ -1932,8 +2123,10 @@ impl BrowserApp {
     fn refresh_internal_tabs(&mut self) {
         let scale = self.device_scale();
         let hist = self.tabs[self.active_tab].history.clone();
-        for tab in &mut self.tabs {
-            if tab.url == "about:newtab" {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != self.active_tab {
+                tab.discard_pixels();
+            } else if tab.url == "about:newtab" {
                 tab.canvas = render_new_tab_themed(self.width, self.height, self.theme, scale).into();
             } else if tab.url.starts_with("rustium://") {
                 tab.canvas = render_internal_page(&tab.url, self.width, self.height, self.theme, &hist, scale, self.extension.as_deref()).into();
@@ -2341,6 +2534,19 @@ impl ApplicationHandler for BrowserApp {
                                 && page_y <= r.y + r.height
                         })
                         .map(|(_, url)| url.clone());
+                    if let PageFrame::Document { page, .. } = &mut self.tabs[self.active_tab].canvas {
+                        if let Some(session) = &page.session {
+                            let path = page.targets.iter().rev().find(|(r, _)| {
+                                page_x >= r.x && page_x < r.x + r.width &&
+                                page_y >= r.y && page_y < r.y + r.height
+                            }).map(|(_, path)| path.clone()).unwrap_or_default();
+                            if session.send(PageEvent::Click(path, page_x, page_y - self.scroll_y)) {
+                                page.clicks.push_back(hit);
+                                self.chrome_dirty = true;
+                                return;
+                            }
+                        }
+                    }
                     if let Some(href) = hit {
                         let url = normalize_url(&href);
                         self.address_bar = url.clone();
@@ -2371,9 +2577,24 @@ impl ApplicationHandler for BrowserApp {
                     w.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event, .. } => {
                 let ctrl_or_cmd =
                     self.modifiers.state().control_key() || self.modifiers.state().super_key();
+                if !ctrl_or_cmd && !self.address_focused && !self.settings_open && !self.site_info_open {
+                    if let PageFrame::Document { page, .. } = &self.tabs[self.active_tab].canvas {
+                        if let Some(session) = &page.session {
+                            let key = match &event.logical_key {
+                                Key::Character(ch) => ch.to_string(),
+                                Key::Named(NamedKey::Space) => " ".to_owned(),
+                                Key::Named(key) => format!("{key:?}"),
+                                _ => "Unidentified".to_owned(),
+                            };
+                            session.send(PageEvent::Key(key, event.state == ElementState::Pressed,
+                                self.modifiers.state().shift_key(), event.repeat));
+                        }
+                    }
+                }
+                if event.state != ElementState::Pressed { return; }
                 match event.logical_key {
                     Key::Named(NamedKey::Enter) if self.address_focused => {
                         self.chrome_dirty = true;
@@ -2602,7 +2823,7 @@ impl ApplicationHandler for BrowserApp {
                     .unwrap_or(1.0);
                 let new_w = (new_size.width as f64 / scale).max(200.0) as f32;
                 let new_h = (new_size.height as f64 / scale).max(160.0) as f32;
-                if (new_w - self.width).abs() > 1.0 || (new_h - self.height).abs() > 1.0 {
+                if new_w != self.width || new_h != self.height {
                     self.width = new_w;
                     self.height = new_h;
                     self.chrome_dirty = true;
@@ -2620,6 +2841,9 @@ impl ApplicationHandler for BrowserApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if matches!(self.tabs[self.active_tab].canvas, PageFrame::DormantInternal) {
+                    self.refresh_internal_tabs();
+                }
                 let scale = self.device_scale();
                 if self.chrome_dirty || self.chrome_cache.as_ref().is_none_or(|bar| bar.scale() != scale) {
                     self.chrome_cache = Some(draw_chrome(self));
@@ -2630,6 +2854,7 @@ impl ApplicationHandler for BrowserApp {
                         gpu.surface.get_current_texture()
                     {
                         let active = &mut self.tabs[self.active_tab];
+                        active.canvas.resize(self.width, self.height, &mut active.links);
                         let is_dark_page = active.url == "about:newtab" || active.url.starts_with("rustium://");
                         let active_url = &active.url;
                         let active_secure = active.is_secure;
@@ -2642,8 +2867,10 @@ impl ApplicationHandler for BrowserApp {
                             || gpu.config.format == wgpu::TextureFormat::Bgra8UnormSrgb;
                         let needed = dst_w * dst_h * 4;
                         self.upload_buf.clear();
-                        if self.upload_buf.capacity() < needed {
-                            self.upload_buf.reserve(needed - self.upload_buf.capacity());
+                        if self.upload_buf.capacity() > needed.saturating_mul(2) {
+                            self.upload_buf = Vec::with_capacity(needed);
+                        } else {
+                            self.upload_buf.reserve(needed);
                         }
                         let pad_color = if is_dark_page {
                             self.theme.tab_strip_bg()
@@ -2866,6 +3093,7 @@ impl ApplicationHandler for BrowserApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_documents();
         if self.address_focused {
             let now = Instant::now();
             if now.duration_since(self.last_blink) >= Duration::from_millis(500) {
@@ -2931,7 +3159,7 @@ fn run_gui(
         settings_open: false,
         site_info_open: false,
         restore_urls,
-        address_focused: true,
+        address_focused: initial_len == 0,
         cursor_idx: initial_len,
         sel_anchor: None,
         dragging_omnibox: false,
@@ -2970,6 +3198,38 @@ fn write_ppm(path: &str, canvas: &Canvas) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inactive_tabs_release_and_recreate_pixels() {
+        use super::{Tab, PageFrame, Canvas};
+        let mut blank = Tab::new("about:newtab".into(), Canvas::new(320, 240), Vec::new());
+        blank.discard_pixels();
+        assert!(matches!(blank.canvas, PageFrame::DormantInternal));
+        let (frame, links) = render_page("https://example.test/", "<p>Hello</p>", "", 320.0, 240.0, None);
+        let mut tab = Tab::new("https://example.test/".into(), frame, links);
+        let pixels = tab.canvas.rasterize(2.0).pixels.clone();
+        tab.discard_pixels();
+        assert!(matches!(tab.canvas, PageFrame::Document { raster: None, .. }));
+        assert_eq!(tab.canvas.rasterize(2.0).pixels, pixels);
+    }
+
+    #[test]
+    fn resource_cache_bounds_bytes_and_evicts_stale_references() {
+        use super::ResourceCache;
+        let mut cache = ResourceCache::default();
+        for n in 0..1000 {
+            cache.load(&format!("missing{n}"), || None);
+        }
+        assert_eq!(cache.entries.len(), ResourceCache::MAX_ENTRIES);
+        cache.retain(&Default::default());
+        assert_eq!(cache.bytes, 0);
+        cache.load("too-big", || Some(vec![0; ResourceCache::MAX_BYTES]));
+        assert!(cache.entries.is_empty());
+        cache.load("tile", || Some(vec![42]));
+        assert_eq!(cache.load("tile", || panic!("cache miss")), Some(vec![42]));
+        cache.retain(&Default::default());
+        assert_eq!(cache.bytes, 0);
+    }
+
     #[test]
     fn extensions_shortcuts_target_the_same_store() {
         use super::{settings_sidebar_target, MenuEntry, CHROME_WEB_STORE, MENU_ENTRIES};
@@ -3084,6 +3344,24 @@ mod tests {
             article.value("color"),
             Some(&css::Value::Color(Color { r: 0, g: 128, b: 0, a: 255 }))
         );
+    }
+
+    #[test]
+    fn resize_recomputes_media_rules_and_link_hit_targets() {
+        let (mut frame, mut links) = render_page(
+            "https://example.test/",
+            r#"<html><head>
+                <style media="(max-width: 499px)">a { display: none }</style>
+                </head><body><a href="/next">Next</a></body></html>"#,
+            "", 400.0, 300.0, None,
+        );
+        assert!(links.is_empty());
+        frame.resize(500.0, 300.0, &mut links);
+        assert_eq!(links[0].1, "https://example.test/next");
+        assert_eq!(frame.rasterize(1.0).width, 500);
+        frame.resize(499.0, 300.0, &mut links);
+        assert!(links.is_empty());
+        assert_eq!(frame.rasterize(1.0).width, 499);
     }
 
     #[test]

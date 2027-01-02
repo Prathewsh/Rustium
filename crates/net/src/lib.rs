@@ -148,7 +148,9 @@ pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, NetError> {
             break;
         }
         if pos + size > data.len() {
-            return Err(NetError::InvalidResponse("truncated chunk body".to_string()));
+            return Err(NetError::InvalidResponse(
+                "truncated chunk body".to_string(),
+            ));
         }
         out.extend_from_slice(&data[pos..pos + size]);
         pos += size + 2;
@@ -231,7 +233,10 @@ pub fn fetch_web_with_url(url: &str) -> Result<(String, HttpResponse), NetError>
         .as_ref()
         .map_err(Clone::clone)?;
 
-    let resp = client.get(url).send().map_err(|e| NetError::Io(e.to_string()))?;
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| NetError::Io(e.to_string()))?;
     let final_url = resp.url().to_string();
     let status = resp.status();
     let mut headers = BTreeMap::new();
@@ -277,8 +282,72 @@ pub fn fetch_http(request: &HttpRequest) -> Result<HttpResponse, NetError> {
     parse_response(&buf)
 }
 
+// Page-controlled requests must never follow a redirect outside the origin.
+pub fn fetch_same_origin(
+    document: &str,
+    base: &str,
+    reference: &str,
+) -> Result<HttpResponse, String> {
+    let parse = |s: &str| reqwest::Url::parse(s).map_err(|e| e.to_string());
+    let origin = parse(document)?;
+    let target = parse(base)?.join(reference).map_err(|e| e.to_string())?;
+    if !matches!(origin.scheme(), "http" | "https")
+        || origin.origin() != target.origin()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err("cross-origin request denied".into());
+    }
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let response = client.get(target).send().map_err(|e| e.to_string())?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err("redirect unsupported".into());
+    }
+    let mut body = Vec::new();
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    std::io::Read::take(response, LIMIT + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() as u64 > LIMIT {
+        return Err("response too large".into());
+    }
+    Ok(HttpResponse {
+        status_code: status.as_u16(),
+        reason: status.canonical_reason().unwrap_or("").into(),
+        headers: Default::default(),
+        body,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_requests_reject_origin_changes_before_network_access() {
+        let document = "https://example.test/page";
+        for url in [
+            "http://example.test/",
+            "//other.test/",
+            "https://example.test:8443/",
+            "file:///test",
+        ] {
+            assert_eq!(
+                super::fetch_same_origin(document, document, url).unwrap_err(),
+                "cross-origin request denied"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

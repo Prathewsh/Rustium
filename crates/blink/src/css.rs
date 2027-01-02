@@ -1,6 +1,10 @@
+mod media;
+pub use media::Viewport;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    pub viewport: Viewport,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +40,7 @@ pub struct SimpleSelector {
 pub struct Declaration {
     pub name: String,
     pub value: Value,
+    pub important: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,22 +99,29 @@ impl SimpleSelector {
 }
 
 pub fn parse(source: &str) -> Stylesheet {
+    parse_for_viewport(source, Viewport::default())
+}
+
+pub fn parse_for_viewport(source: &str, viewport: Viewport) -> Stylesheet {
     let mut parser = Parser {
+        viewport,
         pos: 0,
         input: source,
     };
     Stylesheet {
-        rules: parser.parse_rules(),
+        viewport,
+        rules: parser.parse_rules(0),
     }
 }
 
 struct Parser<'a> {
+    viewport: Viewport,
     pos: usize,
     input: &'a str,
 }
 
 impl<'a> Parser<'a> {
-    fn parse_rules(&mut self) -> Vec<Rule> {
+    fn parse_rules(&mut self, nesting: usize) -> Vec<Rule> {
         let mut rules = Vec::new();
         loop {
             self.consume_whitespace();
@@ -125,7 +137,18 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            if self.next_char() == Some('@') {
+            if nesting > 0 && self.consume_if('}') {
+                break;
+            }
+            if self.consume_if('@') {
+                let name = self.parse_identifier();
+                if nesting < 32 && name.eq_ignore_ascii_case("media") {
+                    let query = self.consume_while(|c| !matches!(c, '{' | ';' | '}'));
+                    if self.viewport.matches(&query) && self.consume_if('{') {
+                        rules.extend(self.parse_rules(nesting + 1));
+                        continue;
+                    }
+                }
                 self.skip_at_rule();
                 continue;
             }
@@ -171,6 +194,7 @@ impl<'a> Parser<'a> {
             .split(',')
             .map(|input| {
                 Parser {
+                    viewport: self.viewport,
                     pos: 0,
                     input: input.trim(),
                 }
@@ -248,34 +272,87 @@ impl<'a> Parser<'a> {
                 self.consume_if('}');
                 break;
             }
-            let before = self.pos;
-            let decl = self.parse_declaration();
-            if !decl.name.is_empty() {
-                declarations.push(decl);
+            if self.input[self.pos..].starts_with("/*") {
+                self.pos = self.input[self.pos + 2..]
+                    .find("*/")
+                    .map_or(self.input.len(), |n| self.pos + n + 4);
+                continue;
             }
-            if self.pos == before {
-                if let Some(ch) = self.next_char() {
-                    self.pos += ch.len_utf8();
+            let name = self.parse_identifier().to_ascii_lowercase();
+            self.consume_whitespace();
+            let valid = self.consume_if(':') && !name.is_empty();
+            let start = self.pos;
+            self.consume_while(|c| !matches!(c, ';' | '}'));
+            let mut source = self.input[start..self.pos].trim();
+            self.consume_if(';');
+            if !valid || source.is_empty() {
+                continue;
+            }
+            let important = source.rsplit_once('!').is_some_and(|(value, priority)| {
+                if priority.trim().eq_ignore_ascii_case("important") {
+                    source = value.trim();
+                    true
+                } else {
+                    false
+                }
+            });
+            let parse = |input| {
+                Parser {
+                    input,
+                    pos: 0,
+                    viewport: self.viewport,
+                }
+                .parse_value()
+            };
+            if matches!(name.as_str(), "margin" | "padding" | "border-width" | "gap") {
+                let parts: Vec<_> = source.split_ascii_whitespace().take(5).map(parse).collect();
+                if parts.len() > 1 {
+                    let names = if name == "gap" {
+                        if parts.len() > 2 {
+                            continue;
+                        }
+                        vec!["row-gap".to_string(), "column-gap".to_string()]
+                    } else {
+                        ["top", "right", "bottom", "left"]
+                            .iter()
+                            .map(|side| {
+                                if name == "border-width" {
+                                    format!("border-{side}-width")
+                                } else {
+                                    format!("{name}-{side}")
+                                }
+                            })
+                            .collect()
+                    };
+                    let indices = match parts.len() {
+                        2 => [0, 1, 0, 1],
+                        3 => [0, 1, 2, 1],
+                        4 => [0, 1, 2, 3],
+                        _ => continue,
+                    };
+                    for (name, i) in names.into_iter().zip(indices) {
+                        declarations.push(Declaration {
+                            name,
+                            value: parts[i].clone(),
+                            important,
+                        });
+                    }
+                    continue;
                 }
             }
+            let value = if name == "grid-template-columns" {
+                parse_grid_tracks(source)
+                    .map_or_else(|| Value::Keyword(source.into()), Value::GridTracks)
+            } else {
+                parse(source)
+            };
+            declarations.push(Declaration {
+                name,
+                value,
+                important,
+            });
         }
         declarations
-    }
-
-    fn parse_declaration(&mut self) -> Declaration {
-        let name = self.parse_identifier().to_ascii_lowercase();
-        self.consume_whitespace();
-        self.consume_if(':');
-        self.consume_whitespace();
-        let value = if name == "grid-template-columns" {
-            let source = self.consume_while(|c| !matches!(c, ';' | '}'));
-            parse_grid_tracks(&source).map_or_else(|| Value::Keyword(source), Value::GridTracks)
-        } else {
-            self.parse_value()
-        };
-        self.consume_whitespace();
-        self.consume_if(';');
-        Declaration { name, value }
     }
 
     fn parse_value(&mut self) -> Value {
@@ -354,6 +431,20 @@ impl<'a> Parser<'a> {
         } else {
             let unit_str = self.parse_identifier().to_ascii_lowercase();
             match unit_str.as_str() {
+                "vw" => return Value::Length(num * self.viewport.width / 100.0, Unit::Px),
+                "vh" => return Value::Length(num * self.viewport.height / 100.0, Unit::Px),
+                "vmin" => {
+                    return Value::Length(
+                        num * self.viewport.width.min(self.viewport.height) / 100.0,
+                        Unit::Px,
+                    )
+                }
+                "vmax" => {
+                    return Value::Length(
+                        num * self.viewport.width.max(self.viewport.height) / 100.0,
+                        Unit::Px,
+                    )
+                }
                 "em" => Unit::Em,
                 "rem" => Unit::Rem,
                 _ => Unit::Px,
@@ -486,8 +577,12 @@ fn is_ident_char(c: char) -> bool {
 }
 
 pub fn parse_inline_declarations(source: &str) -> Vec<Declaration> {
+    inline_for_viewport(source, Viewport::default())
+}
+
+pub fn inline_for_viewport(source: &str, viewport: Viewport) -> Vec<Declaration> {
     let wrapped = format!("* {{ {source} }}");
-    parse(&wrapped)
+    parse_for_viewport(&wrapped, viewport)
         .rules
         .into_iter()
         .flat_map(|r| r.declarations)
@@ -577,5 +672,31 @@ mod tests {
         );
         assert_eq!(decls[1].value, Value::Length(2.0, Unit::Em));
         assert_eq!(decls[2].value, Value::Length(50.0, Unit::Percent));
+    }
+    #[test]
+    fn nested_media_queries_preserve_source_order_and_viewport_units() {
+        let size = super::Viewport {
+            width: 640.0,
+            height: 480.0,
+        };
+        let sheet = super::parse_for_viewport(
+            r#"
+            @media print { p { width: 1px } }
+            @media screen and (min-width: 40em) and (orientation: landscape) {
+                @media (max-height: 480px) { p { width: 50vw } }
+                @media (max-width: 639px) { p { width: 1px } }
+            }
+            @media print, (min-height: 30rem) { p { height: 25vh } }
+            p { padding: 2vmin }
+        "#,
+            size,
+        );
+        assert_eq!(sheet.rules.len(), 3);
+        for (rule, px) in sheet.rules.iter().zip([320.0, 120.0, 9.6]) {
+            assert_eq!(
+                rule.declarations[0].value,
+                super::Value::Length(px, super::Unit::Px)
+            );
+        }
     }
 }

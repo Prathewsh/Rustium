@@ -1,13 +1,10 @@
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 
 use rustium_blink::dom::Node;
 use rustium_blink::layout::{layout_tree, Dimensions};
 use rustium_blink::{css, html, style};
 
-use crate::common::{
-    BrowserToRenderer, DocumentReply, DocumentRequest, IpcEndpoint, RendererToBrowser,
-    MAX_DOCUMENT_MESSAGE,
-};
+use crate::common::{BrowserToRenderer, IpcEndpoint, RendererToBrowser};
 use crate::script_dom::run_scripts;
 
 pub fn collect_page_scripts(
@@ -66,27 +63,7 @@ pub fn run_content_scripts<'a>(
     .1
 }
 
-pub fn run_document_stdio() -> Result<(), String> {
-    crate::sandbox::apply_renderer_sandbox()?;
-    let mut input = Vec::new();
-    io::stdin()
-        .lock()
-        .take(MAX_DOCUMENT_MESSAGE + 1)
-        .read_to_end(&mut input)
-        .map_err(|error| error.to_string())?;
-    if input.len() as u64 > MAX_DOCUMENT_MESSAGE {
-        return Err("renderer input exceeds the size limit".into());
-    }
-    let DocumentRequest {
-        mut dom,
-        page_scripts,
-        extension_scripts,
-    } = serde_json::from_slice(&input).map_err(|error| error.to_string())?;
-    let (_, mut errors) = run_scripts(&mut dom, &page_scripts);
-    errors.extend(run_scripts(&mut dom, &extension_scripts).1);
-    serde_json::to_writer(io::stdout().lock(), &DocumentReply { dom, errors })
-        .map_err(|error| error.to_string())
-}
+pub use crate::session::run_document_stdio;
 
 pub fn run_renderer_stdio() {
     if let Err(error) = crate::sandbox::apply_renderer_sandbox() {
@@ -129,7 +106,13 @@ pub fn run_renderer(endpoint: IpcEndpoint<RendererToBrowser, BrowserToRenderer>)
                     continue;
                 }
 
-                let sheet = css::parse(&css_source);
+                let sheet = css::parse_for_viewport(
+                    &css_source,
+                    css::Viewport {
+                        width: viewport_width,
+                        height: viewport_height,
+                    },
+                );
                 let styled = style::style_tree(&dom, &sheet);
                 let (root_width, root_height) = styled
                     .children

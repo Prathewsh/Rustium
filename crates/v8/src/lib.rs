@@ -37,7 +37,14 @@ pub struct Runtime {
 
 impl Default for Runtime {
     fn default() -> Self {
+        Self::with_loader(std::rc::Rc::new(engine::module::MapModuleLoader::new()))
+    }
+}
+
+impl Runtime {
+    pub fn with_loader(loader: std::rc::Rc<impl engine::module::ModuleLoader>) -> Self {
         let mut context = Context::builder()
+            .module_loader(loader)
             .can_block(false)
             .build()
             .expect("initialize JavaScript realm");

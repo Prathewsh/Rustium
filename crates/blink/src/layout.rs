@@ -362,6 +362,33 @@ impl<'a> LayoutBox<'a> {
         let padding_left = lookup(style, &["padding-left", "padding"], &zero);
         let padding_right = lookup(style, &["padding-right", "padding"], &zero);
 
+        let edges = [&border_left, &border_right, &padding_left, &padding_right]
+            .into_iter()
+            .map(to_pixels)
+            .sum::<f32>();
+        let inset = if matches!(style.value("box-sizing"), Some(Value::Keyword(s)) if s == "border-box")
+        {
+            edges
+        } else {
+            0.0
+        };
+        let limit = |key| {
+            style
+                .value(key)
+                .filter(|v| matches!(v, Value::Length(..)))
+                .map(|value| (to_pixels(value) - inset).max(0.0))
+        };
+        let available = containing_block.content.width
+            - edges
+            - to_pixels(&margin_left)
+            - to_pixels(&margin_right);
+        let preferred = limit("width").unwrap_or(available);
+        let constrained = preferred
+            .min(limit("max-width").unwrap_or(f32::INFINITY))
+            .max(limit("min-width").unwrap_or(0.0));
+        if width != auto || constrained != preferred {
+            width = Value::Length(constrained, Unit::Px);
+        }
         let total: f32 = [
             &margin_left,
             &margin_right,
@@ -579,11 +606,21 @@ impl<'a> LayoutBox<'a> {
 
     fn calculate_block_height(&mut self) {
         let style = self.get_style_node();
-        if let Some(Value::Length(h, Unit::Px)) = style.value("height") {
-            self.dimensions.content.height = *h;
-            return;
-        }
-        if self.dimensions.content.height == 0.0 {
+        let d = &self.dimensions;
+        let inset = if matches!(style.value("box-sizing"), Some(Value::Keyword(s)) if s == "border-box")
+        {
+            d.padding.top + d.padding.bottom + d.border.top + d.border.bottom
+        } else {
+            0.0
+        };
+        let limit = |name| match style.value(name) {
+            Some(Value::Length(h, Unit::Px)) => Some((h - inset).max(0.0)),
+            _ => None,
+        };
+        let explicit = limit("height");
+        let min = limit("min-height").unwrap_or(0.0);
+        let max = limit("max-height").unwrap_or(f32::INFINITY);
+        if explicit.is_none() && self.dimensions.content.height == 0.0 {
             if let Some(el) = style.node.as_element() {
                 if !matches!(
                     el.tag_name.as_str(),
@@ -599,6 +636,10 @@ impl<'a> LayoutBox<'a> {
                 }
             }
         }
+        self.dimensions.content.height = explicit
+            .unwrap_or(self.dimensions.content.height)
+            .min(max)
+            .max(min);
     }
 }
 
@@ -687,6 +728,39 @@ fn collect_links_rec(layout_box: &LayoutBox<'_>, out: &mut Vec<(Rect, String)>) 
     }
 }
 
+/// Associate painted boxes with DOM paths. Anonymous layout wrappers and
+/// display:none siblings mean that layout indices cannot be used as DOM indices.
+pub fn event_targets(root: &crate::dom::Node, layout: &LayoutBox<'_>) -> Vec<(Rect, Vec<usize>)> {
+    use crate::dom::Node;
+    use std::collections::HashMap;
+    type Paths = HashMap<*const Node, Vec<usize>>;
+    fn index(node: &Node, path: &mut Vec<usize>, paths: &mut Paths) {
+        if node.as_element().is_some() {
+            paths.insert(node, path.clone());
+        }
+        for (i, child) in node.children.iter().enumerate() {
+            path.push(i);
+            index(child, path, paths);
+            path.pop();
+        }
+    }
+    fn visit(layout: &LayoutBox<'_>, paths: &Paths, out: &mut Vec<(Rect, Vec<usize>)>) {
+        if let BoxType::BlockNode(style) | BoxType::InlineNode(style) = layout.box_type {
+            if let Some(path) = paths.get(&std::ptr::from_ref(style.node)) {
+                out.push((layout.dimensions.border_box(), path.clone()));
+            }
+        }
+        for child in &layout.children {
+            visit(child, paths, out);
+        }
+    }
+    let mut paths = Paths::new();
+    index(root, &mut Vec::new(), &mut paths);
+    let mut targets = Vec::new();
+    visit(layout, &paths, &mut targets);
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +774,34 @@ mod tests {
         viewport.content.width = 300.0;
         viewport.content.height = 200.0;
         verify(&layout_tree(&styled.children[0], viewport));
+    }
+
+    #[test]
+    fn hit_targets_keep_dom_indices_across_hidden_siblings() {
+        let dom = html::parse("<main><i>hidden</i><button>Go</button></main>");
+        let sheet = css::parse("main {display:block} i {display:none}");
+        let styled = style::style_tree(&dom, &sheet);
+        let mut viewport = Dimensions::default();
+        viewport.content.width = 320.0;
+        let layout = layout_tree(&styled, viewport);
+        let targets = event_targets(&dom, &layout);
+        let (rect, path) = targets.last().unwrap();
+        assert_eq!(path, &[0, 1]);
+        assert!(rect.width > 0.0 && rect.height > 0.0);
+    }
+
+    #[test]
+    fn constrains_border_box_and_expands_shorthands_with_priority() {
+        layout_fixture(
+            "<main style='padding-left: 50px'></main>",
+            "main { display:block; width:100%; max-width:200px; box-sizing:border-box;
+                margin: 10px auto; padding: 4px 8px 12px 16px !important; min-height:40px; }",
+            |layout| {
+                let d = layout.dimensions;
+                assert_eq!((d.content.x, d.content.y), (66.0, 14.0));
+                assert_eq!((d.content.width, d.content.height), (176.0, 24.0));
+            },
+        );
     }
 
     #[test]

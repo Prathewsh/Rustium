@@ -1,5 +1,5 @@
 use rustium_base::Id;
-use rustium_blink::painting::{Canvas, DisplayCommand, DisplayList};
+use rustium_blink::painting::{Canvas, DisplayList};
 
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -44,33 +44,7 @@ impl Compositor {
         let ox = parent_x + layer.offset_x;
         let oy = parent_y + layer.offset_y;
         for cmd in &layer.display_list {
-            let shifted = match cmd {
-                DisplayCommand::SolidColor(color, rect) => {
-                    let mut r = *rect;
-                    r.x += ox;
-                    r.y += oy;
-                    DisplayCommand::SolidColor(*color, r)
-                }
-                DisplayCommand::DrawText(text, color, rect) => {
-                    let mut r = *rect;
-                    r.x += ox;
-                    r.y += oy;
-                    DisplayCommand::DrawText(text.clone(), *color, r)
-                }
-                DisplayCommand::DrawSizedText(text, color, rect, size) => {
-                    let mut r = *rect;
-                    r.x += ox;
-                    r.y += oy;
-                    DisplayCommand::DrawSizedText(text.clone(), *color, r, *size)
-                }
-                DisplayCommand::DrawImage(img, rect) => {
-                    let mut r = *rect;
-                    r.x += ox;
-                    r.y += oy;
-                    DisplayCommand::DrawImage(img.clone(), r)
-                }
-            };
-            canvas.paint_item(&shifted);
+            canvas.paint_offset(cmd, ox, oy);
         }
         for child in &layer.children {
             Self::composite_layer(canvas, child, ox, oy);
@@ -81,6 +55,7 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustium_blink::painting::DisplayCommand;
     use rustium_blink::css::Color;
     use rustium_blink::layout::Rect;
 

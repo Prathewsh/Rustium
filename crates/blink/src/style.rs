@@ -141,20 +141,43 @@ fn specified_values(
     let mut values = PropertyMap::new();
     let mut rules = matching_rules(elem, stylesheet, ancestors);
     rules.sort_by_key(|(spec, _)| *spec);
-    for (_, rule) in rules {
-        for decl in &rule.declarations {
-            apply_declaration(&mut values, &decl.name, &decl.value);
-        }
-    }
-    if let Some(inline_css) = elem.attr("style") {
-        for decl in crate::css::parse_inline_declarations(inline_css) {
-            apply_declaration(&mut values, &decl.name, &decl.value);
+    let inline = elem
+        .attr("style")
+        .map(|css| crate::css::inline_for_viewport(css, stylesheet.viewport))
+        .unwrap_or_default();
+    for priority in [false, true] {
+        for decl in rules
+            .iter()
+            .flat_map(|(_, rule)| &rule.declarations)
+            .chain(&inline)
+        {
+            if decl.important == priority {
+                apply_declaration(&mut values, &decl.name, &decl.value);
+            }
         }
     }
     values
 }
 
 fn apply_declaration(values: &mut PropertyMap, name: &str, value: &Value) {
+    // Single-value shorthands also reset earlier individual sides.
+    match name {
+        "padding" | "margin" | "border-width" => {
+            for side in ["top", "right", "bottom", "left"] {
+                let key = if name == "border-width" {
+                    format!("border-{side}-width")
+                } else {
+                    format!("{name}-{side}")
+                };
+                values.insert(key, value.clone());
+            }
+        }
+        "gap" => {
+            values.insert("row-gap".into(), value.clone());
+            values.insert("column-gap".into(), value.clone());
+        }
+        _ => {}
+    }
     let property = match (name, value) {
         ("background", Value::Color(_)) => "background-color",
         _ => name,
