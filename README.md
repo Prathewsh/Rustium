@@ -104,50 +104,11 @@ Rustium applies matching content stylesheets to HTTP and HTTPS pages and runs su
 | `crates/content` | `content/` | Browser/renderer IPC, DOM bindings, CRX3 loading, and renderer isolation |
 | `crates/browser` | `chrome/` | Native browser window, tabs, address bar, navigation, and headless output |
 
-## Build and test
+## Testing and performance
 
-```bash
-cargo check --workspace
-cargo test --workspace
-```
-
-The [page runtime test](scripts/test-page-runtime.py) uses Python 3 and a temporary local HTTP server. It loads an ES module and a relative import, triggers a delayed click, fetches JSON, and checks the resulting pixels in a snapshot.
-
-```bash
-cargo build -p rustium-browser
-python3 scripts/test-page-runtime.py
-```
-
-## Memory usage on macOS
-
-Rustium releases inactive tab pixel buffers, shares repeated images within a display list, and collects temporary JavaScript objects after activity subsides. Each document caches up to 256 resource entries and 8 MiB of resource data and keys. Decoded pixels, the DOM, and JavaScript memory are outside that budget.
-
-### Local benchmark
-
-In one macOS run on January 2, 2027, the release build used **35.9% less memory than Chrome for Testing** on the same local page.
-
-| Browser | Processes | Median physical footprint |
-| --- | ---: | ---: |
-| Rustium release | 2 | 203.6 MiB |
-| Chrome for Testing | 9 | 317.5 MiB |
-
-The [benchmark](scripts/benchmark-memory.py) requests a 1024 × 768 window and serves a page with 150 paragraphs and 20 copies of one SVG. After 30 timer-driven DOM updates, it samples each browser’s process tree nine times. This single-page result does not predict memory use across other sites or tab counts.
-
-### Leak checks
-
-Apple’s `leaks` tool reported zero leaks in the diagnostic browser and renderer. The [renderer stress test](scripts/test-renderer-memory.py) also reported zero at startup and after 30, 300, and 1,000 updates. In the regular release, the GUI scan flagged four renderer allocations totaling 320 bytes. The two builds represent JavaScript references differently, so these results do not prove that every allocation is reclaimed.
-
-Build the leak-check variant first and save it separately. Its Boa values use ordinary pointers so Apple's heap scanner can follow them. The regular release uses smaller NaN-boxed values, which can appear unreachable in native scans.
-
-```bash
-cargo build --release -p rustium-browser -p rustium-v8 --features rustium-v8/leak-check
-cp target/release/rustium-browser target/release/rustium-leak-check
-cargo build --release -p rustium-browser
-python3 scripts/test-renderer-memory.py target/release/rustium-leak-check
-python3 scripts/benchmark-memory.py --diagnostic target/release/rustium-leak-check
-```
-
-The scripts require Python 3 and macOS developer tools. The benchmark uses Playwright’s installed Chrome for Testing by default. Pass `--chromium /path/to/executable` to select another Chromium build. Add `--leaks` to scan the regular release as well.
+- [Build and test Rustium](docs/testing.md) covers workspace checks and the end-to-end page runtime test.
+- [Memory benchmark](docs/benchmarks.md) compares Rustium with Chrome for Testing and explains how to reproduce the results.
+- [Memory management and leak checks](docs/memory.md) covers cache limits, the diagnostic build, and renderer stress tests.
 
 ## Roadmap
 
